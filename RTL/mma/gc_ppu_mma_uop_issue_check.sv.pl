@@ -66,12 +66,10 @@ input                               ppu_id;
 input [1:0]                         umma_instr_uop_local_simple_age;
 input [1:0]                         umma_instr_uop_remote_simple_age;
 
-input [2:0]                         uop_wb_vector_shift_valid_0;
-input [2:0]                         uop_wb_vector_shift_valid_1;
-input [3*$mb_addr_bit_width-1:0]                    uop_instr_d_mb_addr_vector_0;
-input [3*$mb_addr_bit_width-1:0]                    uop_instr_d_mb_addr_vector_1;
-input [3-1:0]                       uop_instr_is_half_vector_0;
-input [3-1:0]                       uop_instr_is_half_vector_1;
+input [2:0]                         uop_instr_wb_vector_valid_0;
+input [2:0]                         uop_instr_wb_vector_valid_1;
+input [3*$mb_addr_bit_width-1:0]                    uop_instr_wb_d_mb_addr_vector_0;
+input [3*$mb_addr_bit_width-1:0]                    uop_instr_wb_d_mb_addr_vector_1;
 ";
 
 foreach my $instr (0..1) {
@@ -402,7 +400,6 @@ wire uop_instr_local_s_4x1 = (umma_instr_local_d_mode == S_4X1_F) | (umma_instr_
 wire uop_instr_local_d_4x1 = (umma_instr_local_d_mode == D_4X1_F) | (umma_instr_local_d_mode == D_4X1_H);
 wire uop_instr_local_s_2x2 = (umma_instr_local_d_mode == S_2X2_F);
 wire uop_instr_local_d_2x2 = (umma_instr_local_d_mode == D_2X2_F);
-wire uop_instr_local_is_half = (umma_instr_local_d_mode == S_4X1_H) | (umma_instr_local_d_mode == D_4X1_H);
 ";
 
 
@@ -434,7 +431,6 @@ assign {umma_instr_remote_wg_cnt,
 
 wire uop_instr_remote_d_4x1 = (umma_instr_remote_d_mode == D_4X1_F) | (umma_instr_remote_d_mode == D_4X1_H);
 wire uop_instr_remote_d_2x2 = (umma_instr_remote_d_mode == D_2X2_F);
-wire uop_instr_remote_is_half = (umma_instr_remote_d_mode == D_4X1_H);
 ";
 
 print "
@@ -599,7 +595,6 @@ wire uop_instr_cmask_ready = uop_instr_0_local_is_top ? uop_instr_0_cmask_ready 
 wire [",$sfb_set_number/2-1,":0] umma_instr_local_sfb_rd_ready_vector = uop_instr_0_local_is_top ? umma_instr_0_sfb_rd_ready_vector[1:0] : umma_instr_1_sfb_rd_ready_vector[1:0];
 
 wire [$mb_addr_bit_width-1:0] uop_instr_local_d_mb_addr_flop;
-wire uop_instr_local_is_half_flop;
 wire uop_instr_q0_local_sfb_column_loc_flop;
 wire uop_instr_q1_local_sfb_column_loc_flop;
 wire uop_instr_q2_local_sfb_column_loc_flop;
@@ -621,10 +616,9 @@ wire umma_instr_local_sparse_flop;
 wire [$column_shift_bit_width-1:0] umma_instr_local_column_shift_flop;
 wire [",$sfb_set_number/2-1,":0] umma_instr_local_sfb_rd_ready_vector_flop;
 wire uop_instr_cmask_ready_flop;
-gc_den_reg #(",$mb_addr_bit_width+1+4+5+1+$bs_bit_width+$entry_id_bit_width+1+$column_shift_bit_width+$sfb_set_number/2+1,")
+gc_den_reg #(",$mb_addr_bit_width+4+5+1+$bs_bit_width+$entry_id_bit_width+1+$column_shift_bit_width+$sfb_set_number/2+1,")
 uop_instr_local_check_info_reg(
     .out ({uop_instr_local_d_mb_addr_flop,
-           uop_instr_local_is_half_flop,
            uop_instr_q0_local_sfb_column_loc_flop,
            uop_instr_q1_local_sfb_column_loc_flop,
            uop_instr_q2_local_sfb_column_loc_flop,
@@ -644,7 +638,6 @@ uop_instr_local_check_info_reg(
     .clk (clk), .reset_(reset_),
     .en  (uop_instr_local_check_info_reg_en),
     .in  ({uop_instr_local_d_mb_addr,
-           uop_instr_local_is_half,
            uop_instr_q0_local_sfb_column_loc,
            uop_instr_q1_local_sfb_column_loc,
            uop_instr_q2_local_sfb_column_loc,
@@ -665,7 +658,6 @@ uop_instr_local_check_info_reg(
 
 
 wire [$mb_addr_bit_width-1:0] uop_instr_remote_d_mb_addr_flop;
-wire uop_instr_remote_is_half_flop;
 wire uop_instr_q0_remote_sfb_column_loc_flop;
 //sfb data check: the remote ready vector is selected before the register so the whole d1 check
 //bundle rides on one enable.
@@ -680,10 +672,9 @@ wire [$bs_bit_width-1:0] umma_instr_remote_bs_flop;
 wire umma_instr_remote_sparse_flop;
 wire [",$sfb_set_number/2-1,":0] umma_instr_remote_sfb_rd_ready_vector_flop;
 wire uop_instr_remote_check_info_reg_en = uop_instr_0_remote_valid | uop_instr_1_remote_valid;
-gc_den_reg #(",$mb_addr_bit_width+1+1+2+1+$bs_bit_width+1+$sfb_set_number/2,")
+gc_den_reg #(",$mb_addr_bit_width+1+2+1+$bs_bit_width+1+$sfb_set_number/2,")
 uop_instr_remote_check_info_reg(
     .out ({uop_instr_remote_d_mb_addr_flop,
-           uop_instr_remote_is_half_flop,
            uop_instr_q0_remote_sfb_column_loc_flop,
            uop_instr_remote_d_2x2_flop,
            uop_instr_remote_d_4x1_flop,
@@ -694,7 +685,6 @@ uop_instr_remote_check_info_reg(
     .clk (clk), .reset_(reset_),
     .en  (uop_instr_remote_check_info_reg_en),
     .in  ({uop_instr_remote_d_mb_addr,
-           uop_instr_remote_is_half,
            uop_instr_q0_remote_sfb_column_loc,
            uop_instr_remote_d_2x2,
            uop_instr_remote_d_4x1,
@@ -839,51 +829,41 @@ wire uop_instr_local_sfb_check_pass = (~(|umma_instr_local_bs_flop)) ? 1'b1 :
 
 
 //wb conflict check
-//uop_instr_d_mb_addr_vector_0 is used for qppu0 and qppu1
-//uop_instr_d_mb_addr_vector_1 is used for qppu2 and qppu3 uop_instr_is_half_vector_0
+//uop_instr_wb_d_mb_addr_vector_0 is used for qppu0 and qppu1
+//uop_instr_wb_d_mb_addr_vector_1 is used for qppu2 and qppu3 
 //when one uop to update the vector, 1x4, 4x1, s_2x2 will update vector_0 and vector_1
 //however, d_2x2 local uop is for qppu0/1 and remore uop is for qppu2/3, so d_2x2 local uop will update vector_0 and d_2x2 remote uop will update vector_1
 wire [$mb_column_id_bit_width-1:0] uop_instr_local_d_mb_addr_high_column = uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] + ${mb_column_id_bit_width}'d7;
 
-wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_0 = uop_instr_d_mb_addr_vector_0[",0*$mb_addr_bit_width+16-1,":",0*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
-wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_1 = uop_instr_d_mb_addr_vector_0[",1*$mb_addr_bit_width+16-1,":",1*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
-wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_2 = uop_instr_d_mb_addr_vector_0[",2*$mb_addr_bit_width+16-1,":",2*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_0 = uop_instr_wb_d_mb_addr_vector_0[",0*$mb_addr_bit_width+16-1,":",0*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_1 = uop_instr_wb_d_mb_addr_vector_0[",1*$mb_addr_bit_width+16-1,":",1*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_0_d_mb_addr_high_column_2 = uop_instr_wb_d_mb_addr_vector_0[",2*$mb_addr_bit_width+16-1,":",2*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
 
-wire uop_instr_local_d_mb_addr_check_pass_0_0 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width-1:0]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_0) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_0[0]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[",0*$mb_addr_bit_width+5-1,":",0*$mb_addr_bit_width,"]));
-wire uop_instr_local_d_mb_addr_check_pass_0_1 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_1) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_0[1]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[",1*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",1*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
-wire uop_instr_local_d_mb_addr_check_pass_0_2 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_2) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_0[2]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[",2*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",2*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
+wire uop_instr_local_d_mb_addr_check_pass_0_0 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width-1:0]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_0);
+wire uop_instr_local_d_mb_addr_check_pass_0_1 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_1);
+wire uop_instr_local_d_mb_addr_check_pass_0_2 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_2);
 
-wire uop_instr_local_wb_check_pass_0 = ((uop_wb_vector_shift_valid_0[0] ? uop_instr_local_d_mb_addr_check_pass_0_0 : 1'b1) & 
-                                        (uop_wb_vector_shift_valid_0[1] ? uop_instr_local_d_mb_addr_check_pass_0_1 : 1'b1) & 
-                                        (uop_wb_vector_shift_valid_0[2] ? uop_instr_local_d_mb_addr_check_pass_0_2 : 1'b1)) | (!umma_instr_local_acc_flop) ;//acc = 0 do not need check, always pass
+wire uop_instr_local_wb_check_pass_0 = ((uop_instr_wb_vector_valid_0[0] ? uop_instr_local_d_mb_addr_check_pass_0_0 : 1'b1) & 
+                                        (uop_instr_wb_vector_valid_0[1] ? uop_instr_local_d_mb_addr_check_pass_0_1 : 1'b1) & 
+                                        (uop_instr_wb_vector_valid_0[2] ? uop_instr_local_d_mb_addr_check_pass_0_2 : 1'b1)) | (!umma_instr_local_acc_flop) ;//acc = 0 do not need check, always pass
 
-wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_0 = uop_instr_d_mb_addr_vector_1[",0*$mb_addr_bit_width+16-1,":",0*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
-wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_1 = uop_instr_d_mb_addr_vector_1[",1*$mb_addr_bit_width+16-1,":",1*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
-wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_2 = uop_instr_d_mb_addr_vector_1[",2*$mb_addr_bit_width+16-1,":",2*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_0 = uop_instr_wb_d_mb_addr_vector_1[",0*$mb_addr_bit_width+16-1,":",0*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_1 = uop_instr_wb_d_mb_addr_vector_1[",1*$mb_addr_bit_width+16-1,":",1*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
+wire [$mb_column_id_bit_width-1:0] uop_vector_1_d_mb_addr_high_column_2 = uop_instr_wb_d_mb_addr_vector_1[",2*$mb_addr_bit_width+16-1,":",2*$mb_addr_bit_width,"] + ${mb_column_id_bit_width}'d7;
 
-wire [5-1:0] uop_vector_1_d_mb_addr_high_lane_0 = uop_instr_d_mb_addr_vector_1[",0*$mb_addr_bit_width+5-1,":",0*$mb_addr_bit_width,"] + (uop_instr_is_half_vector_1[0] ? 5'd15 : 5'd31);
-wire [5-1:0] uop_vector_1_d_mb_addr_high_lane_1 = uop_instr_d_mb_addr_vector_1[",1*$mb_addr_bit_width+5-1,":",1*$mb_addr_bit_width,"] + (uop_instr_is_half_vector_1[1] ? 5'd15 : 5'd31);
-wire [5-1:0] uop_vector_1_d_mb_addr_high_lane_2 = uop_instr_d_mb_addr_vector_1[",2*$mb_addr_bit_width+5-1,":",2*$mb_addr_bit_width,"] + (uop_instr_is_half_vector_1[2] ? 5'd15 : 5'd31);
+wire uop_instr_local_d_mb_addr_check_pass_1_0 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width-1:0]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_0);
+wire uop_instr_local_d_mb_addr_check_pass_1_1 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_1);
+wire uop_instr_local_d_mb_addr_check_pass_1_2 = (uop_instr_local_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
+                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_2);
 
-wire uop_instr_local_d_mb_addr_check_pass_1_0 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width-1:0]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_0) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_1[0]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",0*$mb_addr_bit_width+5-1,":",0*$mb_addr_bit_width,"]));
-wire uop_instr_local_d_mb_addr_check_pass_1_1 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_1) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_1[1]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",1*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",1*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
-wire uop_instr_local_d_mb_addr_check_pass_1_2 = (uop_instr_local_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
-                                                (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_2) |
-                                                ((uop_instr_local_is_half_flop == uop_instr_is_half_vector_1[2]) & (uop_instr_local_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",2*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",2*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
-
-wire uop_instr_local_wb_check_pass_1 = ((uop_wb_vector_shift_valid_1[0] ? uop_instr_local_d_mb_addr_check_pass_1_0 : 1'b1) & 
-                                        (uop_wb_vector_shift_valid_1[1] ? uop_instr_local_d_mb_addr_check_pass_1_1 : 1'b1) & 
-                                        (uop_wb_vector_shift_valid_1[2] ? uop_instr_local_d_mb_addr_check_pass_1_2 : 1'b1)) | (!umma_instr_local_acc_flop) ;
+wire uop_instr_local_wb_check_pass_1 = ((uop_instr_wb_vector_valid_1[0] ? uop_instr_local_d_mb_addr_check_pass_1_0 : 1'b1) & 
+                                        (uop_instr_wb_vector_valid_1[1] ? uop_instr_local_d_mb_addr_check_pass_1_1 : 1'b1) & 
+                                        (uop_instr_wb_vector_valid_1[2] ? uop_instr_local_d_mb_addr_check_pass_1_2 : 1'b1)) | (!umma_instr_local_acc_flop) ;
 
 //when one uop to check wb conflict, 1x4, 4x1, s_2x2 will check vector_0 and vector_1 at the same time,
 //however, d_2x2 local uop will only check vector_0 and d_2x2 remote uop will only check vector_1 for ppu 0
@@ -926,35 +906,28 @@ wire uop_instr_remote_sfb_check_pass = (~(|umma_instr_remote_bs_flop)) ? 1'b1 : 
 
 //wb conflict check
 wire [$mb_column_id_bit_width-1:0] uop_instr_remote_d_mb_addr_high_column = uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] + ${mb_column_id_bit_width}'d7;
-//wire [5-1:0] uop_instr_remote_d_mb_addr_high_lane = uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] + (uop_instr_remote_is_half_flop ? 5'd15 : 5'd31);
 
-wire uop_instr_remote_d_mb_addr_check_pass_0_0 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width-1:0]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_0) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_0[0]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width]));
-wire uop_instr_remote_d_mb_addr_check_pass_0_1 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_1) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_0[1]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[",1*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",1*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
-wire uop_instr_remote_d_mb_addr_check_pass_0_2 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_2) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_0[2]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_0[",2*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",2*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
+wire uop_instr_remote_d_mb_addr_check_pass_0_0 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width-1:0]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_0);
+wire uop_instr_remote_d_mb_addr_check_pass_0_1 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_1);
+wire uop_instr_remote_d_mb_addr_check_pass_0_2 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_0[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_0_d_mb_addr_high_column_2);
 
-wire uop_instr_remote_wb_check_pass_0 = ((uop_wb_vector_shift_valid_0[0] ? uop_instr_remote_d_mb_addr_check_pass_0_0 : 1'b1) & 
-                                         (uop_wb_vector_shift_valid_0[1] ? uop_instr_remote_d_mb_addr_check_pass_0_1 : 1'b1) & 
-                                         (uop_wb_vector_shift_valid_0[2] ? uop_instr_remote_d_mb_addr_check_pass_0_2 : 1'b1)) | (!umma_instr_remote_acc_flop) ;
+wire uop_instr_remote_wb_check_pass_0 = ((uop_instr_wb_vector_valid_0[0] ? uop_instr_remote_d_mb_addr_check_pass_0_0 : 1'b1) & 
+                                         (uop_instr_wb_vector_valid_0[1] ? uop_instr_remote_d_mb_addr_check_pass_0_1 : 1'b1) & 
+                                         (uop_instr_wb_vector_valid_0[2] ? uop_instr_remote_d_mb_addr_check_pass_0_2 : 1'b1)) | (!umma_instr_remote_acc_flop) ;
 
-wire uop_instr_remote_d_mb_addr_check_pass_1_0 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width-1:0]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_0) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_1[0]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",0*$mb_addr_bit_width+5-1,":",0*$mb_addr_bit_width,"]));
-wire uop_instr_remote_d_mb_addr_check_pass_1_1 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_1) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_1[1]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",1*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",1*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
-wire uop_instr_remote_d_mb_addr_check_pass_1_2 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
-                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_2) |
-                                                 ((uop_instr_remote_is_half_flop == uop_instr_is_half_vector_1[2]) & (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width+5-1:$mb_column_id_bit_width] != uop_instr_d_mb_addr_vector_1[",2*$mb_addr_bit_width+$mb_column_id_bit_width+5-1,":",2*$mb_addr_bit_width+$mb_column_id_bit_width,"]));
+wire uop_instr_remote_d_mb_addr_check_pass_1_0 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width-1:0]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_0);
+wire uop_instr_remote_d_mb_addr_check_pass_1_1 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width-1:$mb_addr_bit_width]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_1);
+wire uop_instr_remote_d_mb_addr_check_pass_1_2 = (uop_instr_remote_d_mb_addr_high_column < uop_instr_wb_d_mb_addr_vector_1[$mb_column_id_bit_width+$mb_addr_bit_width*2-1:$mb_addr_bit_width*2]) | 
+                                                 (uop_instr_remote_d_mb_addr_flop[$mb_column_id_bit_width-1:0] > uop_vector_1_d_mb_addr_high_column_2);
 
-wire uop_instr_remote_wb_check_pass_1 = ((uop_wb_vector_shift_valid_1[0] ? uop_instr_remote_d_mb_addr_check_pass_1_0 : 1'b1) & 
-                                         (uop_wb_vector_shift_valid_1[1] ? uop_instr_remote_d_mb_addr_check_pass_1_1 : 1'b1) & 
-                                         (uop_wb_vector_shift_valid_1[2] ? uop_instr_remote_d_mb_addr_check_pass_1_2 : 1'b1)) | (!umma_instr_remote_acc_flop) ;
+wire uop_instr_remote_wb_check_pass_1 = ((uop_instr_wb_vector_valid_1[0] ? uop_instr_remote_d_mb_addr_check_pass_1_0 : 1'b1) & 
+                                         (uop_instr_wb_vector_valid_1[1] ? uop_instr_remote_d_mb_addr_check_pass_1_1 : 1'b1) & 
+                                         (uop_instr_wb_vector_valid_1[2] ? uop_instr_remote_d_mb_addr_check_pass_1_2 : 1'b1)) | (!umma_instr_remote_acc_flop) ;
 
 //when one uop to check wb conflict, 1x4, 4x1, s_2x2 will check vector_0 and vector_1 at the same time,
 //however, d_2x2 local uop will only check vector_0 and d_2x2 remote uop will only check vector_1 for ppu 0
