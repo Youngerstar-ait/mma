@@ -770,6 +770,51 @@ print $fh <<'EOF';
                (!ppusctrl_seq_en || opcode_filter_str == "umma");
     endfunction
 
+    // Build both the transaction and GAC scheduler inputs once per test.
+    // Preserve explicit BWG streams, hold tests and mixed PPUSCTRL traffic.
+    function void randomize_umma_bwg_blocks();
+        int remaining, length, id;
+        bit [511:0] used;
+        if (!mma_seq_en || ppusctrl_seq_en || !random_test_mode ||
+            local_bwg_hold_en || req_num <= 0 ||
+            local_bwg_id_q.size() != 1 || local_bwg_id_q[0] != 0 ||
+            local_bwg_instr_num_q.size() != 1 || local_bwg_instr_num_q[0] != 100000 ||
+            ppu0_ls_vbase_q.size() != 1 || ppu1_ls_vbase_q.size() != 1)
+            return;
+
+        // Only ordinary MMA instructions consume a block slot.
+        remaining = 0;
+        for (int i = 0; i < req_num; i++) begin
+            if (req_bus_id[i] != pscvInstr) return;
+            if (req_opcode[i] inside {OPCODE_G_MBALLOC, OPCODE_G_MBDEALLOC}) continue;
+            if (!(req_opcode[i] inside {-1, OPCODE_G_UMMA, OPCODE_G_TEMBAR,
+                                        OPCODE_G_MBSHIFT, OPCODE_G_LDLSTMB})) return;
+            remaining++;
+        end
+        if (remaining == 0) return;
+
+        // The scheduler groups by ID. Use distinct 9-bit IDs to preserve order.
+        local_bwg_id_q.delete();
+        local_bwg_instr_num_q.delete();
+        used = '0;
+        while (remaining > 0) begin
+            id = $urandom_range(511, 0);
+            while (used[id]) id = (id + 1) % 512;
+            used[id] = 1'b1;
+            // Keep short request groups together and absorb the final tail.
+            length = (remaining <= 32 || local_bwg_id_q.size() == 511)
+                     ? remaining : 8 * $urandom_range(4, 2);
+            if (length < remaining && remaining - length < 16) length -= 8;
+            local_bwg_id_q.push_back(id);
+            local_bwg_instr_num_q.push_back(length);
+            remaining -= length;
+        end
+        while (ppu0_ls_vbase_q.size() < local_bwg_id_q.size()) begin
+            ppu0_ls_vbase_q.push_back(ppu0_ls_vbase_q[0]);
+            ppu1_ls_vbase_q.push_back(ppu1_ls_vbase_q[0]);
+        end
+    endfunction
+
     extern function void apply_random_fields();
     extern function bit parse_num_list(string s, ref int q[$]);
     extern task pad2maxlen(ref int work_group_number_q[$],
@@ -793,6 +838,7 @@ endfunction : new
 
 function void pscPlusargs::get_plusargs();
     int group_cnter;
+    int random_bwg_en;
     `get_args_int(req_num, 1)
     `get_args_int(group_number_per_wg, 1)
     `get_args_int(qppu0_tr_read_gap_cycle, 1000)
@@ -1008,6 +1054,8 @@ for my $f (@fields) {
 print $fh <<'EOF';
     if (random_test_mode && random_fields_str != "")
         apply_random_fields();
+    if ($value$plusargs("umma_random_bwg=%d", random_bwg_en) && random_bwg_en == 1)
+        randomize_umma_bwg_blocks();
 endfunction : get_plusargs
 
 function void pscPlusargs::get_instruction();
