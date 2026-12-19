@@ -548,6 +548,8 @@ print $fh <<'EOF';
     int uvm_id_q[$];
     // GAC local BWG streaming allocation (work_group_number_q style):
     // +local_bwg_id_seq=     : successive local_bwg_id values to assign
+    // A single -1 selects random blocks in UMMA-only random tests.
+    // Block lengths replace the inherited instruction quota in this mode.
     // +local_bwg_instr_num=  : per local_bwg_id, how many instructions
     // +ppu0_ls_vbase_seq=    : per local_bwg_id, ls_vbase on PPU0
     // +ppu1_ls_vbase_seq=    : per local_bwg_id, ls_vbase on PPU1
@@ -777,8 +779,7 @@ print $fh <<'EOF';
         bit [511:0] used;
         if (!mma_seq_en || ppusctrl_seq_en || !random_test_mode ||
             local_bwg_hold_en || req_num <= 0 ||
-            local_bwg_id_q.size() != 1 || local_bwg_id_q[0] != 0 ||
-            local_bwg_instr_num_q.size() != 1 || local_bwg_instr_num_q[0] != 100000 ||
+            local_bwg_instr_num_q.size() != 1 ||
             ppu0_ls_vbase_q.size() != 1 || ppu1_ls_vbase_q.size() != 1)
             return;
 
@@ -838,7 +839,6 @@ endfunction : new
 
 function void pscPlusargs::get_plusargs();
     int group_cnter;
-    int random_bwg_en;
     `get_args_int(req_num, 1)
     `get_args_int(group_number_per_wg, 1)
     `get_args_int(qppu0_tr_read_gap_cycle, 1000)
@@ -1054,7 +1054,7 @@ for my $f (@fields) {
 print $fh <<'EOF';
     if (random_test_mode && random_fields_str != "")
         apply_random_fields();
-    if ($value$plusargs("umma_random_bwg=%d", random_bwg_en) && random_bwg_en == 1)
+    if (local_bwg_id_q.size() == 1 && local_bwg_id_q[0] == -1)
         randomize_umma_bwg_blocks();
 endfunction : get_plusargs
 

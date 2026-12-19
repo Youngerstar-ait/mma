@@ -732,7 +732,7 @@ sub random_test_lines {
 
     my @f = (
         "random_test_mode = 1",
-        "umma_random_bwg = 1",
+        "local_bwg_id_seq = -1",
         ($fields ne '' ? ("random_fields = $fields") : ()),
         "req_num = $req_num",
         # Override safe defaults with -1 so random tests can freely randomize
