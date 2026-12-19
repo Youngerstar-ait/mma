@@ -526,20 +526,30 @@ class pscUmmaInstDepChecker extends uvm_object;
             end
         end
 
-        // The done interface carries {wg_cnt, group_id} but no PC/order tag,
-        // so concurrent instructions in the same dependency domain can only
-        // be retired in issue order. Ignore a repeated done for the current
-        // head rather than crediting the same QPPU twice.
-        if (ldlstmb_pending_q[key][0].done_mask[qid]) begin
-            begin
-                `uvm_info("UMMA_FUNC_TRACE", $sformatf("[FUNC_RETURN] pscUmmaInstDepChecker::observe_ldlstmb_done qid=%0d done=%0d wg_cnt=%0d group_id=%0d exit=return_void", qid, done, wg_cnt, group_id), UVM_LOW)
+        // No PC tag: assume one completion per asserted sample and FIFO
+        // order within each QPPU/key. Other QPPUs may still be on the head.
+        begin : match_ldlstmb_done
+            int idx;
+            idx = -1;
+            for (int i = 0; i < ldlstmb_pending_q[key].size(); i++) begin
+                if (ldlstmb_pending_q[key][i].issue_mask[qid] &&
+                    !ldlstmb_pending_q[key][i].done_mask[qid]) begin
+                    idx = i;
+                    break;
+                end
+            end
+            if (idx < 0) begin
+                print_error($sformatf(
+                    "LDLSTMB done has no issued outstanding request: qppu%0d wg_cnt %0d group_id %0d",
+                    qid, wg_cnt, group_id), `__FILE__, `__LINE__);
                 return;
             end
+            ldlstmb_pending_q[key][idx].done_mask[qid] = 1'b1;
         end
 
-        ldlstmb_pending_q[key][0].done_mask[qid] = 1'b1;
-
-        if (ldlstmb_pending_q[key][0].done_mask == 4'b1111) begin
+        // Release dependencies only in queue order.
+        while (ldlstmb_pending_q[key].size() > 0 &&
+               ldlstmb_pending_q[key][0].done_mask == 4'b1111) begin
             complete_1wg_wait(wg_cnt, ldlstmb_pending_q[key][0].pc);
             void'(ldlstmb_pending_q[key].pop_front());
             print_pass($sformatf(
