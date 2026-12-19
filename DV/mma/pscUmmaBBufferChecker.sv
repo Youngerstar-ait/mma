@@ -1,4 +1,5 @@
 
+
 // ============================================================
 // B-Buffer Lane Resource Checker
 // Target model:
@@ -92,8 +93,8 @@ class pscUmmaBBufferChecker;
         int       pc;
         bit       is_shift;
         bit [3:0] quadrant_valid;
-        bit [6:0] addr[4][4];
-        bit [3:0] addr_mask;
+        bit [6:0] addr[4][8];
+        bit [7:0] addr_mask;
         int       due_cycle;
     } release_evt_t;
     release_evt_t release_q[$];
@@ -854,19 +855,26 @@ class pscUmmaBBufferChecker;
         input bit quad0_clear_valid,
         input bit [6:0] quad0_clear_addr_0, input bit [6:0] quad0_clear_addr_1,
         input bit [6:0] quad0_clear_addr_2, input bit [6:0] quad0_clear_addr_3,
+        input bit [6:0] quad0_clear_addr_4, input bit [6:0] quad0_clear_addr_5,
+        input bit [6:0] quad0_clear_addr_6, input bit [6:0] quad0_clear_addr_7,
         input bit quad1_clear_valid,
         input bit [6:0] quad1_clear_addr_0, input bit [6:0] quad1_clear_addr_1,
         input bit [6:0] quad1_clear_addr_2, input bit [6:0] quad1_clear_addr_3,
+        input bit [6:0] quad1_clear_addr_4, input bit [6:0] quad1_clear_addr_5,
+        input bit [6:0] quad1_clear_addr_6, input bit [6:0] quad1_clear_addr_7,
         input bit quad2_clear_valid,
         input bit [6:0] quad2_clear_addr_0, input bit [6:0] quad2_clear_addr_1,
         input bit [6:0] quad2_clear_addr_2, input bit [6:0] quad2_clear_addr_3,
+        input bit [6:0] quad2_clear_addr_4, input bit [6:0] quad2_clear_addr_5,
+        input bit [6:0] quad2_clear_addr_6, input bit [6:0] quad2_clear_addr_7,
         input bit quad3_clear_valid,
         input bit [6:0] quad3_clear_addr_0, input bit [6:0] quad3_clear_addr_1,
         input bit [6:0] quad3_clear_addr_2, input bit [6:0] quad3_clear_addr_3,
-        input bit [3:0] clear_lane_mask,
+        input bit [6:0] quad3_clear_addr_4, input bit [6:0] quad3_clear_addr_5,
+        input bit [6:0] quad3_clear_addr_6, input bit [6:0] quad3_clear_addr_7,
+        input bit [7:0] clear_lane_mask,
         input int clear_pc_plus_one
     );
-
         release_evt_t evt;
 
         evt.pc = clear_pc_plus_one;
@@ -882,20 +890,39 @@ class pscUmmaBBufferChecker;
         evt.addr[0][1] = quad0_clear_addr_1;
         evt.addr[0][2] = quad0_clear_addr_2;
         evt.addr[0][3] = quad0_clear_addr_3;
+        evt.addr[0][4] = quad0_clear_addr_4;
+        evt.addr[0][5] = quad0_clear_addr_5;
+        evt.addr[0][6] = quad0_clear_addr_6;
+        evt.addr[0][7] = quad0_clear_addr_7;
+
         evt.addr[1][0] = quad1_clear_addr_0;
         evt.addr[1][1] = quad1_clear_addr_1;
         evt.addr[1][2] = quad1_clear_addr_2;
         evt.addr[1][3] = quad1_clear_addr_3;
+        evt.addr[1][4] = quad1_clear_addr_4;
+        evt.addr[1][5] = quad1_clear_addr_5;
+        evt.addr[1][6] = quad1_clear_addr_6;
+        evt.addr[1][7] = quad1_clear_addr_7;
+
         evt.addr[2][0] = quad2_clear_addr_0;
         evt.addr[2][1] = quad2_clear_addr_1;
         evt.addr[2][2] = quad2_clear_addr_2;
         evt.addr[2][3] = quad2_clear_addr_3;
+        evt.addr[2][4] = quad2_clear_addr_4;
+        evt.addr[2][5] = quad2_clear_addr_5;
+        evt.addr[2][6] = quad2_clear_addr_6;
+        evt.addr[2][7] = quad2_clear_addr_7;
+
         evt.addr[3][0] = quad3_clear_addr_0;
         evt.addr[3][1] = quad3_clear_addr_1;
         evt.addr[3][2] = quad3_clear_addr_2;
         evt.addr[3][3] = quad3_clear_addr_3;
+        evt.addr[3][4] = quad3_clear_addr_4;
+        evt.addr[3][5] = quad3_clear_addr_5;
+        evt.addr[3][6] = quad3_clear_addr_6;
+        evt.addr[3][7] = quad3_clear_addr_7;
 
-        if (evt.quadrant_valid != 4'b0000)
+        if (evt.quadrant_valid != 8'b00000000)
             release_q.push_back(evt);
     endfunction
 
@@ -913,7 +940,7 @@ class pscUmmaBBufferChecker;
             for (int quadrant_id = 0; quadrant_id < 4; quadrant_id++) begin
                 seen_lane_by_quadrant[quadrant_id] = '0;
                 if (evt.quadrant_valid[quadrant_id]) begin
-                    for (int slot = 0; slot < 4; slot++) begin
+                    for (int slot = 0; slot < 8; slot++) begin
                         int lane;
                         if (!evt.addr_mask[slot])
                             continue;
@@ -1021,4 +1048,3 @@ class pscUmmaBBufferChecker;
     endfunction
 
 endclass
-
