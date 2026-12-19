@@ -549,7 +549,8 @@ print $fh <<'EOF';
     // GAC local BWG streaming allocation (work_group_number_q style):
     // +local_bwg_id_seq=     : successive local_bwg_id values to assign
     // A single -1 selects random blocks in UMMA-only random tests.
-    // Block lengths replace the inherited instruction quota in this mode.
+    // With random IDs, local_bwg_instr_num=-1 randomizes lengths; a positive
+    // value fixes the length except for the final partial block.
     // +local_bwg_instr_num=  : per local_bwg_id, how many instructions
     // +ppu0_ls_vbase_seq=    : per local_bwg_id, ls_vbase on PPU0
     // +ppu1_ls_vbase_seq=    : per local_bwg_id, ls_vbase on PPU1
@@ -775,7 +776,7 @@ print $fh <<'EOF';
     // Build both the transaction and GAC scheduler inputs once per test.
     // Preserve explicit BWG streams, hold tests and mixed PPUSCTRL traffic.
     function void randomize_umma_bwg_blocks();
-        int remaining, length, id;
+        int remaining, length, id, block_len;
         bit [511:0] used;
         if (!mma_seq_en || ppusctrl_seq_en || !random_test_mode ||
             local_bwg_hold_en || req_num <= 0 ||
@@ -794,6 +795,12 @@ print $fh <<'EOF';
         end
         if (remaining == 0) return;
 
+        block_len = local_bwg_instr_num_q[0];
+        if (block_len != -1 && block_len <= 0)
+            $fatal(1, "Random BWG IDs require local_bwg_instr_num=-1 or a positive length");
+        if (block_len > 0 && (remaining - 1) / block_len >= 512)
+            $fatal(1, "Fixed BWG length would require more than 512 distinct IDs");
+
         // The scheduler groups by ID. Use distinct 9-bit IDs to preserve order.
         local_bwg_id_q.delete();
         local_bwg_instr_num_q.delete();
@@ -802,10 +809,14 @@ print $fh <<'EOF';
             id = $urandom_range(511, 0);
             while (used[id]) id = (id + 1) % 512;
             used[id] = 1'b1;
-            // Keep short request groups together and absorb the final tail.
-            length = (remaining <= 32 || local_bwg_id_q.size() == 511)
-                     ? remaining : 8 * $urandom_range(4, 2);
-            if (length < remaining && remaining - length < 16) length -= 8;
+            if (block_len == -1) begin
+                // Keep short request groups together and absorb the final tail.
+                length = (remaining <= 32 || local_bwg_id_q.size() == 511)
+                         ? remaining : 8 * $urandom_range(4, 2);
+                if (length < remaining && remaining - length < 16) length -= 8;
+            end else begin
+                length = (remaining < block_len) ? remaining : block_len;
+            end
             local_bwg_id_q.push_back(id);
             local_bwg_instr_num_q.push_back(length);
             remaining -= length;
