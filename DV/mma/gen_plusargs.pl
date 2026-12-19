@@ -1064,10 +1064,6 @@ function void pscPlusargs::apply_random_fields();
                         req_opcode[ii] = -1;
                 end
                 "mode":        req_aloc[ii]      = -1;
-                "remote_state":       req_m_size[ii] = -1;
-                "peer_accept_state":  req_m_size[ii] = -1;
-                "local_ready":        req_m_size[ii] = -1;
-                "traffic_pattern":    req_m_size[ii] = -1;
                 "qppu_id": begin
                     req_qppu_id_rand_en[ii] = 1'b1;
                     if (is_umma_random_slot(ii))
