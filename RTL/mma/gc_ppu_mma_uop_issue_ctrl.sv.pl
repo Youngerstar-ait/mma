@@ -70,21 +70,37 @@ ref_cnt_dbg_q0_clear_addr_0,
 ref_cnt_dbg_q0_clear_addr_1,
 ref_cnt_dbg_q0_clear_addr_2,
 ref_cnt_dbg_q0_clear_addr_3,
+ref_cnt_dbg_q0_clear_addr_4,
+ref_cnt_dbg_q0_clear_addr_5,
+ref_cnt_dbg_q0_clear_addr_6,
+ref_cnt_dbg_q0_clear_addr_7,
 ref_cnt_dbg_q1_clear_valid,
 ref_cnt_dbg_q1_clear_addr_0,
 ref_cnt_dbg_q1_clear_addr_1,
 ref_cnt_dbg_q1_clear_addr_2,
 ref_cnt_dbg_q1_clear_addr_3,
+ref_cnt_dbg_q1_clear_addr_4,
+ref_cnt_dbg_q1_clear_addr_5,
+ref_cnt_dbg_q1_clear_addr_6,
+ref_cnt_dbg_q1_clear_addr_7,
 ref_cnt_dbg_q2_clear_valid,
 ref_cnt_dbg_q2_clear_addr_0,
 ref_cnt_dbg_q2_clear_addr_1,
 ref_cnt_dbg_q2_clear_addr_2,
 ref_cnt_dbg_q2_clear_addr_3,
+ref_cnt_dbg_q2_clear_addr_4,
+ref_cnt_dbg_q2_clear_addr_5,
+ref_cnt_dbg_q2_clear_addr_6,
+ref_cnt_dbg_q2_clear_addr_7,
 ref_cnt_dbg_q3_clear_valid,
 ref_cnt_dbg_q3_clear_addr_0,
 ref_cnt_dbg_q3_clear_addr_1,
 ref_cnt_dbg_q3_clear_addr_2,
 ref_cnt_dbg_q3_clear_addr_3,
+ref_cnt_dbg_q3_clear_addr_4,
+ref_cnt_dbg_q3_clear_addr_5,
+ref_cnt_dbg_q3_clear_addr_6,
+ref_cnt_dbg_q3_clear_addr_7,
 ref_cnt_dbg_clear_lane_mask,
 ref_cnt_dbg_clear_PC_plus_one,
 //uop read done
@@ -204,7 +220,7 @@ print "
 output                              ref_cnt_q${quadrant}_clear_valid;";
 }
 
-foreach my $addr (0..3){
+foreach my $addr (0..7){
 foreach my $quadrant (0..3){
 print "
 output [",$local_b_buffer_addr_bit_width-1,":0]                        ref_cnt_q${quadrant}_clear_addr_shift_${addr};";
@@ -212,7 +228,7 @@ output [",$local_b_buffer_addr_bit_width-1,":0]                        ref_cnt_q
 }
 
 print "
-output [3:0]                        ref_cnt_clear_lane_mask;
+output [7:0]                        ref_cnt_clear_lane_mask;
 
 output                              umma_instr_uop_entry_ready;
 output                              umma_uop_sfb_clear_valid;
@@ -496,9 +512,9 @@ wire                               umma_instr_${instr}_${client}_clear;
 }
 print "
 wire                               uop_instr_${instr}_fifo_empty;
-wire [2:0]                         uop_wb_vector_shift_valid_${instr};
-wire [3*$mb_addr_bit_width-1:0]                    uop_instr_d_mb_addr_vector_${instr};//0: for qppu0/1, 1: for qppu2/3
-wire [3-1:0]                       uop_instr_is_half_vector_${instr};
+wire [2:0]                         uop_instr_wb_vector_valid_${instr};
+wire [3*$mb_addr_bit_width-1:0]                    uop_instr_wb_d_mb_addr_vector_${instr};//0: for qppu0/1, 1: for qppu2/3
+wire [3-1:0]                       uop_instr_wb_is_half_vector_${instr};
 wire                               d1_uop_instr_${instr}_is_last;
 wire                               umma_instr_${instr}_clear;
 wire [",$entry_id_bit_width-1,":0]                         umma_instr_${instr}_clear_entry_id;
@@ -827,7 +843,7 @@ print "
 assign uop_instr_0_fifo_empty = uop_instr_0_local_fifo_empty & uop_instr_0_remote_fifo_empty;
 assign uop_instr_1_fifo_empty = uop_instr_1_local_fifo_empty & uop_instr_1_remote_fifo_empty;
 wire uop_fifo_empty = uop_instr_0_fifo_empty & uop_instr_1_fifo_empty;
-assign umma_instr_uop_entry_ready = (uop_instr_0_fifo_empty | uop_instr_1_fifo_empty) & (!umma_instr_uop_local_waiting_fifo_full) & (!umma_instr_uop_remote_waiting_fifo_full);
+assign umma_instr_uop_entry_ready = (((!uop_instr_round_robin_flag) & uop_instr_0_fifo_empty) | (uop_instr_round_robin_flag & uop_instr_1_fifo_empty)) & (!umma_instr_uop_local_waiting_fifo_full) & (!umma_instr_uop_remote_waiting_fifo_full);
 ";
 
 foreach my $client (qw(local remote)){
@@ -919,7 +935,7 @@ dummy_uop_instr_${instr}_${client}_wait_flag_reg(
 //beat late, which also kept uop_issue_ctrl_idle from ever asserting again.
 wire [1:0] dummy_uop_instr_${instr}_${client}_issue_cnt_nxt = dummy_uop_instr_${instr}_${client}_preempt ? 2'd0 :
                                                              (dummy_uop_instr_${instr}_${client}_issue_cnt + 2'd1);
-wire dummy_uop_instr_${instr}_${client}_issue_cnt_reg_en = d0_dummy_uop_instr_${instr}_${client}_fifo_pop | dummy_uop_instr_${instr}_${client}_wait_flag;
+wire dummy_uop_instr_${instr}_${client}_issue_cnt_reg_en = d0_dummy_uop_instr_${instr}_${client}_fifo_pop | dummy_uop_instr_${instr}_${client}_wait_flag | dummy_uop_instr_${instr}_${client}_preempt;
 
 gc_dren_reg #(2, {2'd0})
 dummy_uop_instr_${instr}_${client}_issue_cnt_reg(
@@ -2341,7 +2357,10 @@ assign umma_clear_per_quad_normal_b_lane = umma_clear_1x4 ? (umma_clear_normal_b
 ";
 
 print "
-//4 cycle to clear maxshift lane
+//2 cycle to clear maxshift lane: up to 8 lanes per quadrant per cycle covers the largest
+//max_shift case (16 lanes) in two beats. The short burst also keeps the whole clear inside
+//the window before the next instruction's last-uop pulse can reload the geometry registers,
+//so a later clear cannot be cut in half by its successor.
 wire umma_cnt_clear_cnt_clr_valid;
 wire umma_cnt_clear_flag;
 wire umma_cnt_clear_flag_set_valid = umma_clear_dec_valid;
@@ -2357,14 +2376,13 @@ umma_cnt_clear_flag_reg(
     .in  (umma_cnt_clear_flag_nxt)
 );
 
-wire [1:0] umma_cnt_clear_cnt;
+wire umma_cnt_clear_cnt;
 wire umma_cnt_clear_cnt_set_valid = umma_clear_dec_valid | umma_cnt_clear_flag;
-assign umma_cnt_clear_cnt_clr_valid = (umma_clear_per_quad_max_shift_lane == 5'd16) ? (umma_cnt_clear_cnt == 2'd3) :
-                                      (umma_clear_per_quad_max_shift_lane == 5'd8)  ? (umma_cnt_clear_cnt == 2'd1) : (umma_cnt_clear_cnt == 2'd0);
-wire [1:0] umma_cnt_clear_cnt_nxt = umma_cnt_clear_cnt_clr_valid ? 2'd0 : (umma_cnt_clear_cnt_set_valid ? (umma_cnt_clear_cnt + 2'd1) : umma_cnt_clear_cnt);
+assign umma_cnt_clear_cnt_clr_valid = (umma_clear_per_quad_max_shift_lane == 5'd16) ? (umma_cnt_clear_cnt == 1'd1) : (umma_cnt_clear_cnt == 1'd0);
+wire umma_cnt_clear_cnt_nxt = umma_cnt_clear_cnt_clr_valid ? 1'd0 : (umma_cnt_clear_cnt_set_valid ? (umma_cnt_clear_cnt + 1'd1) : umma_cnt_clear_cnt);
 wire umma_cnt_clear_cnt_reg_en = umma_cnt_clear_cnt_clr_valid | umma_cnt_clear_cnt_set_valid;
 
-gc_dren_reg #(2, {2'd0})
+gc_dren_reg #(1, {1'd0})
 umma_cnt_clear_cnt_reg(
     .out (umma_cnt_clear_cnt), 
     .clk (clk_gated), .reset_(reset_),
@@ -2377,10 +2395,12 @@ wire umma_cnt_q1_clear_flag = (umma_clear_s_2x2 | umma_clear_1x4) & umma_cnt_cle
 wire umma_cnt_q2_clear_flag = umma_clear_1x4 & umma_cnt_clear_cnt_set_valid;
 wire umma_cnt_q3_clear_flag = umma_clear_1x4 & umma_cnt_clear_cnt_set_valid;
 
-//each cycle clear 4 lanes at most, when max_shift = 1 and sp = 0, only clear 2 lanes
-wire [3:0] umma_cnt_clear_lane_mask = (umma_clear_per_quad_max_shift_lane == 5'd2) ? 4'b0011 : 4'b1111;
+//each cycle clears up to 8 lanes. max_shift=1 and sp=0 needs only 2 lanes, max_shift=2
+//or max_shift=1 with sp=1 needs 4, and everything above uses all 8.
+wire [7:0] umma_cnt_clear_lane_mask = (umma_clear_per_quad_max_shift_lane == 5'd2) ? 8'b0000_0011 :
+                                      (umma_clear_per_quad_max_shift_lane == 5'd4) ? 8'b0000_1111 : 8'b1111_1111;
 
-gc_den_reg #(4)
+gc_den_reg #(8)
 ref_cnt_clear_lane_mask_reg(
     .out (ref_cnt_clear_lane_mask), 
     .clk (clk_gated), .reset_(reset_),
@@ -2402,9 +2422,9 @@ ref_cnt_dbg_clear_PC_plus_one_reg(
 ";
 
 
-foreach my $shift (0..3) {
+foreach my $shift (0..7) {
    print "
-wire [$local_b_buffer_addr_bit_width-1:0] umma_clear_b_buffer_shift_offset_vaddr_${shift} = umma_clear_per_quad_normal_b_lane + ${local_b_buffer_addr_bit_width}'d${shift} + (umma_cnt_clear_cnt << 2);
+wire [$local_b_buffer_addr_bit_width-1:0] umma_clear_b_buffer_shift_offset_vaddr_${shift} = umma_clear_per_quad_normal_b_lane + ${local_b_buffer_addr_bit_width}'d${shift} + (umma_cnt_clear_cnt << 3);
 wire [$local_b_buffer_addr_bit_width-1:0] umma_cnt_q0_clear_addr_shift_${shift};
 assign umma_cnt_q0_clear_addr_shift_${shift} = b_buffer_paddr(umma_clear_b_buffer_base_addr,
                                                   umma_clear_b_buffer_shift_offset_vaddr_${shift},//jump normal b lane to clear maxshift
@@ -2433,6 +2453,7 @@ ref_cnt_clear_addr_shift_${shift}_reg(
            umma_cnt_q3_clear_addr_shift_${shift}})
 );
 
+
 `ifdef VIVANTE_DV_DEBUG
 assign ref_cnt_dbg_q0_clear_addr_${shift} = ref_cnt_q0_clear_addr_shift_${shift};
 assign ref_cnt_dbg_q1_clear_addr_${shift} = ref_cnt_q1_clear_addr_shift_${shift};
@@ -2440,6 +2461,7 @@ assign ref_cnt_dbg_q2_clear_addr_${shift} = ref_cnt_q2_clear_addr_shift_${shift}
 assign ref_cnt_dbg_q3_clear_addr_${shift} = ref_cnt_q3_clear_addr_shift_${shift};
 `endif
 ";
+
 }
 
 foreach my $quadrant (0..3) {
@@ -2457,6 +2479,7 @@ assign ref_cnt_dbg_q${quadrant}_clear_valid = ref_cnt_q${quadrant}_clear_valid;
 `endif
 ";
 }
+
 
 
 print "
@@ -2500,16 +2523,19 @@ wire local_b_cnt_beat_dec_valid = ref_cnt_q0_dec_valid | ref_cnt_q1_dec_valid | 
 
 //margin lanes are retired quadrant by quadrant, popcount(lane_mask) lanes per
 //active quadrant and per cycle, which is exactly what the ref cnt clears
-wire [2:0] local_b_cnt_margin_lane_num = {2'd0, ref_cnt_clear_lane_mask[0]} + {2'd0, ref_cnt_clear_lane_mask[1]} + {2'd0, ref_cnt_clear_lane_mask[2]} + {2'd0, ref_cnt_clear_lane_mask[3]};
+wire [3:0] local_b_cnt_margin_lane_num = {3'd0, ref_cnt_clear_lane_mask[0]} + {3'd0, ref_cnt_clear_lane_mask[1]} +
+                                         {3'd0, ref_cnt_clear_lane_mask[2]} + {3'd0, ref_cnt_clear_lane_mask[3]} +
+                                         {3'd0, ref_cnt_clear_lane_mask[4]} + {3'd0, ref_cnt_clear_lane_mask[5]} +
+                                         {3'd0, ref_cnt_clear_lane_mask[6]} + {3'd0, ref_cnt_clear_lane_mask[7]};
 wire local_b_cnt_margin_dec_valid = ref_cnt_q0_clear_valid | ref_cnt_q1_clear_valid | ref_cnt_q2_clear_valid | ref_cnt_q3_clear_valid;
-wire [4:0] local_b_cnt_margin_dec_num = ({5{local_b_cnt_margin_dec_valid}} & local_b_cnt_margin_lane_num);
+wire [5:0] local_b_cnt_margin_dec_num = ({6{local_b_cnt_margin_dec_valid}} & {2'd0, local_b_cnt_margin_lane_num});
 
 //width: 128 lanes x at most 3 owners (b buffer ref cnt is 2 bit) plus the in flight
 //margin, so the count can never wrap before the buffer is drained
 wire [9:0] local_b_buffer_data_cnt_nxt = local_b_buffer_data_cnt
                                        + {2'd0, local_b_cnt_beat_inc_num}
                                        - {7'd0, local_b_cnt_beat_dec_num}
-                                       - {5'd0, local_b_cnt_margin_dec_num};
+                                       - {4'd0, local_b_cnt_margin_dec_num};
 wire local_b_buffer_data_cnt_reg_en = local_b_cnt_beat_inc_valid | local_b_cnt_beat_dec_valid |
                                       local_b_cnt_margin_dec_valid;
 
@@ -2632,82 +2658,88 @@ assign ppu2qppu_3_req_uop_paddr_quadrant_id = d1_instr_local_1x4 ? 2'd3 : d1_ins
 `endif
 ";
 
+foreach my $part (0..1) {
+if ($part eq 0) {
 print "
 //wb d column id vector
-wire uop_wb_vector_update_valid_0 = ppu2qppu_0_uop_valid_e4 | ppu2qppu_1_uop_valid_e4;
-wire [",$mb_addr_bit_width-1,":0] uop_instr_wb_d_mb_addr_0 = (ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) ? ppu2qppu_0_uop_info_e4.d_mb_address :
-                                       (ppu2qppu_1_uop_valid_e4 & (~ppu2qppu_1_req_uop_is_dummy_e4)) ? ppu2qppu_1_uop_info_e4.d_mb_address : ${mb_addr_bit_width}'b0;
-wire [3*$mb_addr_bit_width-1:0] uop_instr_d_mb_addr_vector_0_nxt = uop_wb_vector_update_valid_0 ? {uop_instr_wb_d_mb_addr_0, uop_instr_d_mb_addr_vector_0[3*$mb_addr_bit_width-1:1*$mb_addr_bit_width]} : uop_instr_d_mb_addr_vector_0;
-
-gc_dren_reg #(3*$mb_addr_bit_width, {3*${mb_addr_bit_width}{1'd0}})
-uop_wb_addr_vector_0_reg(
-    .out (uop_instr_d_mb_addr_vector_0), 
-    .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_0), 
-    .in  (uop_instr_d_mb_addr_vector_0_nxt)
-);
-
-
-wire uop_instr_wb_is_half_0 = (ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) ? ppu2qppu_0_uop_info_e4.d_is_half :
+wire uop_wb_vector_update_valid_${part} = (ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) | (ppu2qppu_1_uop_valid_e4 & (~ppu2qppu_1_req_uop_is_dummy_e4));
+wire uop_instr_wb_is_half_${part} = (ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) ? ppu2qppu_0_uop_info_e4.d_is_half :
                               (ppu2qppu_1_uop_valid_e4 & (~ppu2qppu_1_req_uop_is_dummy_e4)) ? ppu2qppu_1_uop_info_e4.d_is_half : 1'b0;
-wire [3-1:0] uop_instr_is_half_vector_0_nxt = uop_wb_vector_update_valid_0 ? {uop_instr_wb_is_half_0, uop_instr_is_half_vector_0[2:1]} : uop_instr_is_half_vector_0;
-
-gc_dren_reg #(3, {3'd0})
-uop_wb_is_half_vector_0_reg(
-    .out (uop_instr_is_half_vector_0), 
-    .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_0), 
-    .in  (uop_instr_is_half_vector_0_nxt)
-);
-
-wire cur_uop_wb_vector_valid_0 = ((ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) | (ppu2qppu_1_uop_valid_e4 & (~ppu2qppu_1_req_uop_is_dummy_e4)));
-wire [2:0] uop_wb_vector_shift_valid_0_nxt = uop_wb_vector_update_valid_0 ? {cur_uop_wb_vector_valid_0,uop_wb_vector_shift_valid_0[2:1]} : uop_wb_vector_shift_valid_0;
-
-gc_dren_reg #(3, {3'd0})
-uop_wb_vector_valid_0_reg(
-    .out (uop_wb_vector_shift_valid_0), 
-    .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_0), 
-    .in  (uop_wb_vector_shift_valid_0_nxt)
-);
-
-
-wire uop_wb_vector_update_valid_1 = ppu2qppu_2_uop_valid_e4 | ppu2qppu_3_uop_valid_e4;
-wire [",$mb_addr_bit_width-1,":0] uop_instr_wb_d_mb_addr_1 = (ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) ? ppu2qppu_2_uop_info_e4.d_mb_address :
-                                       (ppu2qppu_3_uop_valid_e4 & (~ppu2qppu_3_req_uop_is_dummy_e4)) ? ppu2qppu_3_uop_info_e4.d_mb_address : ${mb_addr_bit_width}'b0;
-wire [3*$mb_addr_bit_width-1:0] uop_instr_d_mb_addr_vector_1_nxt = uop_wb_vector_update_valid_1 ? {uop_instr_wb_d_mb_addr_1, uop_instr_d_mb_addr_vector_1[3*$mb_addr_bit_width-1:1*$mb_addr_bit_width]} : uop_instr_d_mb_addr_vector_1;
-
-gc_dren_reg #(3*$mb_addr_bit_width, {3*${mb_addr_bit_width}{1'd0}})
-uop_wb_addr_vector_1_reg(
-    .out (uop_instr_d_mb_addr_vector_1), 
-    .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_1), 
-    .in  (uop_instr_d_mb_addr_vector_1_nxt)
-);
-
-wire uop_instr_wb_is_half_1 = (ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) ? ppu2qppu_2_uop_info_e4.d_is_half :
+wire [",$mb_addr_bit_width-1,":0] uop_instr_wb_d_mb_addr_${part} = (ppu2qppu_0_uop_valid_e4 & (~ppu2qppu_0_req_uop_is_dummy_e4)) ? ppu2qppu_0_uop_info_e4.d_mb_address :
+                                       (ppu2qppu_1_uop_valid_e4 & (~ppu2qppu_1_req_uop_is_dummy_e4)) ? ppu2qppu_1_uop_info_e4.d_mb_address : ${mb_addr_bit_width}'b0;
+";
+}else{
+print "
+//wb d column id vector
+wire uop_wb_vector_update_valid_${part} = (ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) | (ppu2qppu_3_uop_valid_e4 & (~ppu2qppu_3_req_uop_is_dummy_e4));
+wire uop_instr_wb_is_half_${part} = (ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) ? ppu2qppu_2_uop_info_e4.d_is_half :
                               (ppu2qppu_3_uop_valid_e4 & (~ppu2qppu_3_req_uop_is_dummy_e4)) ? ppu2qppu_3_uop_info_e4.d_is_half : 1'b0;
-wire [3-1:0] uop_instr_is_half_vector_1_nxt = uop_wb_vector_update_valid_1 ? {uop_instr_wb_is_half_1, uop_instr_is_half_vector_1[2:1]} : uop_instr_is_half_vector_1;
+wire [",$mb_addr_bit_width-1,":0] uop_instr_wb_d_mb_addr_${part} = (ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) ? ppu2qppu_2_uop_info_e4.d_mb_address :
+                                       (ppu2qppu_3_uop_valid_e4 & (~ppu2qppu_3_req_uop_is_dummy_e4)) ? ppu2qppu_3_uop_info_e4.d_mb_address : ${mb_addr_bit_width}'b0;
+";
+}
+print "
+wire [1:0] uop_wb_vector_rr_cnt_${part};
+wire uop_wb_vector_rr_cnt_${part}_clr = uop_wb_vector_update_valid_${part} & (uop_wb_vector_rr_cnt_${part} == 2'd2);//3 entry to round-robin
+wire [1:0] uop_wb_vector_rr_cnt_${part}_nxt = uop_wb_vector_rr_cnt_${part}_clr ? 2'd0 : uop_wb_vector_update_valid_${part} ? (uop_wb_vector_rr_cnt_${part} + 1'b1) : uop_wb_vector_rr_cnt_${part};
+wire uop_wb_vector_rr_cnt_${part}_reg_en = uop_wb_vector_rr_cnt_${part}_clr | uop_wb_vector_update_valid_${part};
 
-gc_dren_reg #(3, {3'd0})
-uop_wb_is_half_vector_1_reg(
-    .out (uop_instr_is_half_vector_1), 
+gc_dren_reg #(2, {2'd0})
+uop_wb_vector_rr_cnt_${part}_reg(
+    .out (uop_wb_vector_rr_cnt_${part}), 
     .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_1), 
-    .in  (uop_instr_is_half_vector_1_nxt)
-);
-
-wire cur_uop_wb_vector_valid_1 = ((ppu2qppu_2_uop_valid_e4 & (~ppu2qppu_2_req_uop_is_dummy_e4)) | (ppu2qppu_3_uop_valid_e4 & (~ppu2qppu_3_req_uop_is_dummy_e4)));
-wire [2:0] uop_wb_vector_shift_valid_1_nxt = uop_wb_vector_update_valid_1 ? {cur_uop_wb_vector_valid_1,uop_wb_vector_shift_valid_1[2:1]} : uop_wb_vector_shift_valid_1;
-
-gc_dren_reg #(3, {3'd0})
-uop_wb_vector_valid_1_reg(
-    .out (uop_wb_vector_shift_valid_1), 
-    .clk (clk_gated), .reset_(reset_),
-    .en  (uop_wb_vector_update_valid_1), 
-    .in  (uop_wb_vector_shift_valid_1_nxt)
+    .en  (uop_wb_vector_rr_cnt_${part}_reg_en), 
+    .in  (uop_wb_vector_rr_cnt_${part}_nxt)
 );
 ";
+foreach my $vec (0..2){
+   print "
+wire [3:0] uop_wb_vector_valid_${part}_cnt_${vec};
+wire uop_wb_vector_valid_${part}_${vec};
+wire uop_wb_vector_valid_${part}_${vec}_set = uop_wb_vector_update_valid_${part} & (uop_wb_vector_rr_cnt_${part} == 2'd${vec});
+wire uop_wb_vector_valid_${part}_${vec}_clr = uop_wb_vector_valid_${part}_${vec} & (uop_wb_vector_valid_${part}_cnt_${vec} == 4'd9);//rd -> wr latency is 10 cycle
+wire uop_wb_vector_valid_${part}_${vec}_nxt = uop_wb_vector_valid_${part}_${vec}_clr ? 1'b0 : (uop_wb_vector_valid_${part}_${vec}_set ? 1'b1 : uop_wb_vector_valid_${part}_${vec});
+wire uop_wb_vector_valid_${part}_${vec}_reg_en = uop_wb_vector_valid_${part}_${vec}_clr | uop_wb_vector_valid_${part}_${vec}_set;
+
+gc_dren_reg #(1, {1'd0})
+uop_wb_vector_valid_${part}_${vec}_reg(
+    .out (uop_wb_vector_valid_${part}_${vec}), 
+    .clk (clk_gated), .reset_(reset_),
+    .en  (uop_wb_vector_valid_${part}_${vec}_reg_en), 
+    .in  (uop_wb_vector_valid_${part}_${vec}_nxt)
+);
+
+wire uop_wb_vector_valid_${part}_cnt_${vec}_clr = uop_wb_vector_valid_${part}_${vec}_clr;
+wire [3:0] uop_wb_vector_valid_${part}_cnt_${vec}_nxt = uop_wb_vector_valid_${part}_cnt_${vec}_clr ? 4'd0 : uop_wb_vector_valid_${part}_${vec} ? (uop_wb_vector_valid_${part}_cnt_${vec} + 1'b1) : uop_wb_vector_valid_${part}_cnt_${vec};
+wire uop_wb_vector_valid_${part}_cnt_${vec}_reg_en = uop_wb_vector_rr_cnt_${part}_clr | uop_wb_vector_valid_${part}_${vec};
+
+gc_dren_reg #(4, {4'd0})
+uop_wb_vector_valid_${part}_cnt_${vec}_reg(
+    .out (uop_wb_vector_valid_${part}_cnt_${vec}), 
+    .clk (clk_gated), .reset_(reset_),
+    .en  (uop_wb_vector_valid_${part}_cnt_${vec}_reg_en), 
+    .in  (uop_wb_vector_valid_${part}_cnt_${vec}_nxt)
+);
+
+wire [",$mb_addr_bit_width-1,":0] uop_wb_vector_d_mb_addr_${part}_${vec};
+wire uop_wb_vector_is_half_${part}_${vec};
+wire uop_wb_vector_data_${part}_${vec}_reg_en = uop_wb_vector_valid_${part}_${vec}_set;
+
+gc_dren_reg #(",$mb_addr_bit_width+1,")
+uop_wb_vector_data_${part}_${vec}_reg(
+    .out ({uop_wb_vector_is_half_${part}_${vec},uop_wb_vector_d_mb_addr_${part}_${vec}}), 
+    .clk (clk_gated), .reset_(reset_),
+    .en  (uop_wb_vector_data_${part}_${vec}_reg_en), 
+    .in  ({uop_instr_wb_is_half_${part},uop_instr_wb_d_mb_addr_${part}})
+);
+";
+}
+print "
+assign uop_instr_wb_vector_valid_${part} = {uop_wb_vector_valid_${part}_2,uop_wb_vector_valid_${part}_1,uop_wb_vector_valid_${part}_0};
+assign uop_instr_wb_d_mb_addr_vector_${part} = {uop_wb_vector_d_mb_addr_${part}_2,uop_wb_vector_d_mb_addr_${part}_1,uop_wb_vector_d_mb_addr_${part}_0};
+assign uop_instr_wb_is_half_vector_${part} = {uop_wb_vector_is_half_${part}_2,uop_wb_vector_is_half_${part}_1,uop_wb_vector_is_half_${part}_0};
+";
+}
 
 print "
 wire [$entry_id_bit_width-1:0] ppu2qppu_0_req_uop_entry_id = ppu2qppu_0_req_uop_is_local_e4 ? d1_instr_local_entry_id : d1_instr_remote_entry_id;
@@ -2993,7 +3025,7 @@ uop_phase_recycle_check : assert property (@(posedge clk)
 dummy_preempt_state_scope_check : assert property (@(posedge clk)
     ((dummy_local_uop_preempt | dummy_remote_uop_preempt) |-> (d1_fill_dummy_state | d1_active_state)))
     else \$error(\"gc_ppu_mma_uop_issue_ctrl: dummy uop truncated outside FILL_DUMMY/ACTIVE\");
-local_b_buffer_data_cnt_no_underflow_check : assert property (@(posedge clk) (local_b_buffer_data_cnt >= ({7'd0, local_b_cnt_beat_dec_num} + {5'd0, local_b_cnt_margin_dec_num})));
+local_b_buffer_data_cnt_no_underflow_check : assert property (@(posedge clk) (local_b_buffer_data_cnt >= ({7'd0, local_b_cnt_beat_dec_num} + {4'd0, local_b_cnt_margin_dec_num})));
 local_b_buffer_data_cnt_reuse_inc_check : assert property (@(posedge clk) (local_b_cnt_reuse_inc_valid) |-> (|local_b_cnt_reuse_inc_num));
 `endif
 ";
