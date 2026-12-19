@@ -1,3 +1,5 @@
+
+#!/usr/bin/perl
 use strict;
 use warnings;
 
@@ -262,7 +264,7 @@ print $fh <<'EOF';
 `define get_randomizable_args_int(ARG_NAME, DEFAULT_VAL, DEFAULT_RAND_EN) \
     if (clp.get_arg_value($sformatf("+``ARG_NAME``="), arg)) begin \
         if (arg == "-1") begin \
-            ARG_NAME = DEFAULT_VAL; \
+            ARG_NAME = -1; \
             ARG_NAME``_rand_en = 1'b1; \
         end \
         else begin \
@@ -279,7 +281,7 @@ print $fh <<'EOF';
     if (clp.get_arg_value($sformatf("+``ARG_NAME``="), arg)) begin \
         ENUM_TYPE ``ARG_NAME``_tmp; \
         if (arg == "-1") begin \
-            ARG_NAME = DEFAULT_VAL; \
+            ARG_NAME = -1; \
             ARG_NAME``_rand_en = 1'b1; \
         end \
         else begin \
@@ -342,7 +344,7 @@ print $fh <<'EOF';
         ENUM_TYPE ``ARG_NAME``_tmp; \
         if ($value$plusargs({$sformatf("req%0d_``ARG_NAME``", ii), "=%s"}, ``ARG_NAME``_str)) begin \
             if (``ARG_NAME``_str == "-1") begin \
-                ``STREAM_NAME``[ii] = default_``ARG_NAME``; \
+                ``STREAM_NAME``[ii] = -1; \
                 ``RAND_EN_STREAM``[ii] = 1'b1; \
             end \
             else begin \
@@ -364,7 +366,7 @@ print $fh <<'EOF';
         int ``ARG_NAME``_tmp; \
         if ($value$plusargs({$sformatf("req%0d_``ARG_NAME``", ii), "=%d"}, ``ARG_NAME``_tmp)) begin \
             if (``ARG_NAME``_tmp == -1) begin \
-                ``STREAM_NAME``[ii] = default_``ARG_NAME``; \
+                ``STREAM_NAME``[ii] = -1; \
                 ``RAND_EN_STREAM``[ii] = 1'b1; \
             end \
             else begin \
@@ -434,7 +436,7 @@ for my $f (@fields) {
     if (exists $randomizable_fields{$plusarg_name}) {
         printf $fh "        `uvm_field_sarray_int(%-24s, UVM_DEFAULT)\n", "${name}_rand_en";
     }
-    if ($default eq '-1'){
+    if ($default eq '-1' || exists $randomizable_fields{$plusarg_name}){
     printf $fh "        `uvm_field_int(default_%s, UVM_DEFAULT)\n", $plusarg_name;
     }
     elsif ($kind eq 'int'){
@@ -695,7 +697,7 @@ EOF
 for my $f (@fields) {
     my ($name, $type, $kind, $plusarg_name, $default) = @$f;
     my $decl_type = ($kind eq 'longint') ? 'longint unsigned'
-                  : (($default eq '-1') || ($type eq 'bit')) ? 'int'
+                  : (($default eq '-1') || ($type eq 'bit') || exists $randomizable_fields{$plusarg_name}) ? 'int'
                   : $type;
     printf $fh "    `define_array_args(%-24s, %s)\n", $name, $decl_type;
     if (exists $randomizable_fields{$plusarg_name}) {
@@ -710,7 +712,7 @@ EOF
 for my $f (@fields){
     my ($name, $type, $kind, $plusarg_name, $default) = @$f;
     my $decl_type = ($kind eq 'longint') ? 'longint unsigned'
-                  : (($default eq '-1') || ($type eq 'bit')) ? 'int'
+                  : (($default eq '-1') || ($type eq 'bit') || exists $randomizable_fields{$plusarg_name}) ? 'int'
                   : $type;
     printf $fh "    %-24s  default_%s;\n", $decl_type, $plusarg_name;
     if (exists $randomizable_fields{$plusarg_name}) {
