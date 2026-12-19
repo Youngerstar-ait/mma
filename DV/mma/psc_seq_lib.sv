@@ -1074,7 +1074,11 @@ class pscBaseSeq extends pscDefaultSeq;
                 ldgstl_b2b_pair_qppu_id = $urandom_range(0, 3);
             end
             if(m_plusargs.mma_seq_en)begin
-                if(m_plusargs.req_opcode[ii] inside {umma_opcodes})begin
+                // Random opcode slots carry a placeholder enum (often OPCODE_LOAD).
+                // Only claim such slots here in an MMA-only stream or with the UMMA filter.
+                if ((m_plusargs.req_opcode[ii] inside {umma_opcodes}) ||
+                    (m_plusargs.req_opcode_rand_en[ii] &&
+                     (!m_plusargs.ppusctrl_seq_en || m_plusargs.opcode_filter_str == "umma"))) begin
                     // GAC local BWG streaming advance (always on): when the
                     // current bwg_id has run out of instructions, advance the
                     // stream index (skipping zero-instruction ids) until one
@@ -1096,7 +1100,8 @@ class pscBaseSeq extends pscDefaultSeq;
                                 cur_local_bwg_id, local_bwg_instr_left, cur_ppu0_ls_vbase, cur_ppu1_ls_vbase), UVM_LOW)
                     end
                     if (local_bwg_instr_left > 0 &&
-                        !(m_plusargs.req_opcode[ii] inside {OPCODE_G_MBALLOC, OPCODE_G_MBDEALLOC}))
+                        (m_plusargs.req_opcode_rand_en[ii] ||
+                         !(m_plusargs.req_opcode[ii] inside {OPCODE_G_MBALLOC, OPCODE_G_MBDEALLOC})))
                         local_bwg_instr_left--;
                     umma_tran = new("umma_tran");
                     assert(umma_tran.randomize() with {
@@ -1149,19 +1154,18 @@ class pscBaseSeq extends pscDefaultSeq;
                         `UMMA_DISPATCH_INSTR(wg_mask)
                         `UMMA_DISPATCH_INSTR(ws)
                         
-                        if(m_plusargs.req_opcode[ii] != -1){
+                        if (!m_plusargs.req_opcode_rand_en[ii]) {
                             umma_tran.opcode == m_plusargs.req_opcode[ii];
-                        }
-                        else if(!m_config.is_dut_dppu_2ppu_mode){
-                            umma_tran.opcode inside{OPCODE_G_TEMBAR, OPCODE_G_UMMA, OPCODE_G_MBSHIFT, OPCODE_G_LDLSTMB}; 
-                        }
-                        else {
-                            umma_tran.opcode inside {OPCODE_G_TEMBAR, OPCODE_G_UMMA, OPCODE_G_MBSHIFT, OPCODE_G_LDLSTMB};
+                        } else {
+                            umma_tran.opcode inside {OPCODE_G_TEMBAR, OPCODE_G_UMMA,
+                                                     OPCODE_G_MBSHIFT, OPCODE_G_LDLSTMB};
                         }
                         `UMMA_DISPATCH_COMMON(wg_cnt)
                         //`UMMA_DISPATCH_COMMON(ppu_id)
-                        `UMMA_DISPATCH_COMMON(qppu_id)
-                        `UMMA_DISPATCH_COMMON(group_number)
+                        !m_plusargs.req_qppu_id_rand_en[ii] ->
+                            umma_tran.qppu_id == m_plusargs.req_qppu_id[ii];
+                        !m_plusargs.req_group_number_rand_en[ii] ->
+                            umma_tran.group_number == m_plusargs.req_group_number[ii];
                         `UMMA_DISPATCH_COMMON(age)
                         // GAC local BWG streaming (always on): instruction
                         // transactions carry bus_id=2'b10; when the stream has
