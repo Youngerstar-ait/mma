@@ -1,3 +1,5 @@
+
+
 use strict vars;
 use v_gen;
 use flops;
@@ -104,6 +106,7 @@ input [",$mb_addr_bit_width-1,":0]                        one_wg_all_instr_mbshi
 input [",$mb_addr_bit_width-1,":0]                        two_wg_all_instr_mbshift_mb_addr;
 
 input [",$tcmbar_wg_mask_bit_width-1,":0]                        one_wg_all_instr_tcmbar_wg_mask;
+input [",$wg_rank_width-1,":0]                        one_wg_all_instr_tcmbar_wg_rank;
 input [",$tcmbar_addr_bit_width-1,":0]                        one_wg_all_instr_tcmbar_mbar_addr;
 input                               one_wg_all_instr_tcmbar_multicast;
 input [",$bwg_id_bit_width-1,":0]                         one_wg_all_instr_tcmbar_local_bwg_id;
@@ -526,7 +529,7 @@ wire one_wg_tcmbar_waiting_fifo_empty = (&one_wg_tcmbar_waiting_fifo_empty_vec);
 //the class that owns the corresponding waiting FIFO entry.
 dppu_mma2ppu_mma_tcmbar_info_t one_wg_tcmbar_instr_in_info;
 assign one_wg_tcmbar_instr_in_info.wg_mask      = one_wg_all_instr_tcmbar_wg_mask;
-assign one_wg_tcmbar_instr_in_info.wg_rank      = 4'd0;
+assign one_wg_tcmbar_instr_in_info.wg_rank      = one_wg_all_instr_tcmbar_wg_rank;
 assign one_wg_tcmbar_instr_in_info.mbar_addr    = one_wg_all_instr_tcmbar_mbar_addr;
 assign one_wg_tcmbar_instr_in_info.multicast    = one_wg_all_instr_tcmbar_multicast;
 assign one_wg_tcmbar_instr_in_info.group_number = one_wg_all_instr_tcmbar_group_number;
@@ -732,7 +735,7 @@ print "
 //two wg tcmbar inst info
 dppu_mma2ppu_mma_tcmbar_info_t two_wg_tcmbar_instr_out_info;
 assign two_wg_tcmbar_instr_out_info.wg_mask = dppu_mma2ppu_mma_tcmbar_arv_info.wg_mask;
-assign two_wg_tcmbar_instr_out_info.wg_rank = 4'd0;
+assign two_wg_tcmbar_instr_out_info.wg_rank = dppu_mma2ppu_mma_tcmbar_arv_info.wg_rank;
 assign two_wg_tcmbar_instr_out_info.mbar_addr = dppu_mma2ppu_mma_tcmbar_arv_info.mbar_addr;
 assign two_wg_tcmbar_instr_out_info.multicast = dppu_mma2ppu_mma_tcmbar_arv_info.multicast;
 assign two_wg_tcmbar_instr_out_info.group_number = dppu_mma2ppu_mma_tcmbar_arv_info.group_number;
@@ -748,6 +751,7 @@ assign tembar_arbiter_local_bwg_id = one_wg_tcmbar_waiting_fifo_tcmbar_pop_temp 
 
 ppu2cbctrl_tembar_req_t one_wg_tcmbar_instr_out_info_adj;
 assign one_wg_tcmbar_instr_out_info_adj.wg_mask = one_wg_tcmbar_instr_out_info.wg_mask;
+assign one_wg_tcmbar_instr_out_info_adj.wg_rank = one_wg_tcmbar_instr_out_info.wg_rank;
 assign one_wg_tcmbar_instr_out_info_adj.address = one_wg_tcmbar_instr_out_info.mbar_addr;
 assign one_wg_tcmbar_instr_out_info_adj.ls_vbase = tembar_ls_vbase;
 assign one_wg_tcmbar_instr_out_info_adj.multicast = one_wg_tcmbar_instr_out_info.multicast;
@@ -757,6 +761,7 @@ assign one_wg_tcmbar_instr_out_info_adj.local_bwg_id = one_wg_tcmbar_instr_out_i
 
 ppu2cbctrl_tembar_req_t two_wg_tcmbar_instr_out_info_adj;
 assign two_wg_tcmbar_instr_out_info_adj.wg_mask = two_wg_tcmbar_instr_out_info.wg_mask;
+assign two_wg_tcmbar_instr_out_info_adj.wg_rank = two_wg_tcmbar_instr_out_info.wg_rank;
 assign two_wg_tcmbar_instr_out_info_adj.address = two_wg_tcmbar_instr_out_info.mbar_addr;
 assign two_wg_tcmbar_instr_out_info_adj.ls_vbase = tembar_ls_vbase;
 assign two_wg_tcmbar_instr_out_info_adj.multicast = two_wg_tcmbar_instr_out_info.multicast;
@@ -886,4 +891,3 @@ endmodule
 ";
 
 print Standard_Footer();
-
