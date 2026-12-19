@@ -1,3 +1,5 @@
+
+
 use strict vars;
 use v_gen;
 use flops;
@@ -141,7 +143,7 @@ print "
 input                               ref_cnt_q${quadrant}_clear_valid;";
 }
 
-foreach my $addr (0..3){
+foreach my $addr (0..7){
 foreach my $quadrant (0..3){
 print "
 input [",$local_b_buffer_addr_bit_width-1,":0]                         ref_cnt_q${quadrant}_clear_addr_shift_${addr};";
@@ -149,13 +151,12 @@ input [",$local_b_buffer_addr_bit_width-1,":0]                         ref_cnt_q
 }
 
 print "
-input [3:0]                         ref_cnt_clear_lane_mask;
+input [7:0]                         ref_cnt_clear_lane_mask;
 
-//fome l1lstx
+//from l1lstx
 input                               l1lstx_data_valid;
-input                               l1lstx_data_last;
-input [",$entry_id_bit_width-1,":0]                       l1lstx_data_entry_id;
-input [",$b_buf_sel_bit_width-1,":0]                        l1lstx_data_p_buf_sel;
+input                               umma_normal_wr_addr_fifo_full;
+input                               umma_shift_wr_addr_fifo_full;
 
 //to center b buffer
 output                              umma_b_buffer_wr_addr_fifo_push;
@@ -165,7 +166,6 @@ output [",$local_b_buffer_addr_bit_width-1,":0]                        umma_b_bu
 output [1:0]                        umma_b_buffer_shift_wr_quadrant_id;
 output                              umma_b_buffer_is_shift;
 output                              umma_b_buffer_is_normal;
-output [",$b_buf_sel_bit_width-1,":0]                         umma_b_buffer_p_buf_sel;
 
 output                              ppu2qppu_req_umma_mbshift_ready;//to inst issue ctrl
 
@@ -1105,7 +1105,7 @@ wire ppu2cbdata_mma_a_set_0_available_push_set = (umma_a_read_ctrl_set_0_fifo_pu
 wire ppu2cbdata_mma_a_set_0_available_pop_set = (umma_a_read_ctrl_set_0_fifo_pop_flop & (!umma_a_read_ctrl_set_0_fifo_empty));
 wire ppu2cbdata_mma_a_set_0_available_nxt = ppu2cbdata_mma_a_set_0_available_clr ? 1'b0 : 
                                             ppu2cbdata_mma_a_set_0_available_push_set ? ((!umma_instr_aloc) & (!umma_instr_a_reuse_hit)) :
-                                            ppu2cbdata_mma_a_set_0_available_pop_set ? ((!umma_instr_set_0_fifo_top_type) & (!umma_instr_set_0_fifo_top_reuse_hit)) : ppu2cbdata_mma_a_set_0_available;
+                                            ppu2cbdata_mma_a_set_0_available_pop_set ? ((!umma_instr_set_0_fifo_top_type) & (!umma_instr_set_0_fifo_top_reuse_hit) & (!umma_a_read_ctrl_set_0_fifo_empty)) : ppu2cbdata_mma_a_set_0_available;
 wire ppu2cbdata_mma_a_set_0_available_reg_en = ppu2cbdata_mma_a_set_0_available_clr | ppu2cbdata_mma_a_set_0_available_pop_set | ppu2cbdata_mma_a_set_0_available_push_set;
 gc_dren_reg #(1, 1'd0)
 ppu2cbdata_mma_a_set_0_available_reg(
@@ -1141,7 +1141,7 @@ wire ppu2cbdata_mma_a_set_1_available_push_set = (umma_a_read_ctrl_set_1_fifo_pu
 wire ppu2cbdata_mma_a_set_1_available_pop_set = (umma_a_read_ctrl_set_1_fifo_pop_flop & (!umma_a_read_ctrl_set_1_fifo_empty));
 wire ppu2cbdata_mma_a_set_1_available_nxt = ppu2cbdata_mma_a_set_1_available_clr ? 1'b0 : 
                                             ppu2cbdata_mma_a_set_1_available_push_set ? ((!umma_instr_aloc) & (!umma_instr_a_reuse_hit)) :
-                                            ppu2cbdata_mma_a_set_1_available_pop_set ? ((!umma_instr_set_1_fifo_top_type) & (!umma_instr_set_1_fifo_top_reuse_hit)) : ppu2cbdata_mma_a_set_1_available;
+                                            ppu2cbdata_mma_a_set_1_available_pop_set ? ((!umma_instr_set_1_fifo_top_type) & (!umma_instr_set_1_fifo_top_reuse_hit) & (!umma_a_read_ctrl_set_1_fifo_empty)) : ppu2cbdata_mma_a_set_1_available;
 wire ppu2cbdata_mma_a_set_1_available_reg_en = ppu2cbdata_mma_a_set_1_available_clr | ppu2cbdata_mma_a_set_1_available_pop_set | ppu2cbdata_mma_a_set_1_available_push_set;
 gc_dren_reg #(1, 1'd0)
 ppu2cbdata_mma_a_set_1_available_reg(
@@ -1166,12 +1166,12 @@ wire [$entry_id_bit_width-1:0] umma_instr_mb_a_set_0_entry_id = umma_instr_set_0
 wire [$entry_id_bit_width-1:0] umma_instr_mb_a_set_1_entry_id = umma_instr_set_1_fifo_top_entry_id;
 
 wire umma_instr_mb_a_set_0_available;
-wire umma_instr_mb_a_set_0_available_clr = umma_a_mb_info_update_valid & (!umma_a_mb_set_id) & (!umma_a_mb_reuse_hit) & (umma_a_mb_update_entry_id == umma_instr_mb_a_set_0_entry_id);
+wire umma_instr_mb_a_set_0_available_clr = umma_a_mb_info_update_valid & (!umma_a_mb_set_id) & (!umma_a_mb_reuse_hit) & (!umma_a_read_ctrl_set_0_fifo_empty) & (umma_a_mb_update_entry_id == umma_instr_mb_a_set_0_entry_id);
 wire umma_instr_mb_a_set_0_available_push_set = (umma_a_read_ctrl_set_0_fifo_push & umma_a_read_ctrl_set_0_fifo_empty);
 wire umma_instr_mb_a_set_0_available_pop_set = (umma_a_read_ctrl_set_0_fifo_pop_flop & (!umma_a_read_ctrl_set_0_fifo_empty));
 wire umma_instr_mb_a_set_0_available_nxt = umma_instr_mb_a_set_0_available_clr ? 1'b0 : 
                                            umma_instr_mb_a_set_0_available_push_set ? (umma_instr_aloc & (!umma_instr_a_reuse_hit)) :
-                                           umma_instr_mb_a_set_0_available_pop_set ? (umma_instr_set_0_fifo_top_type & (!umma_instr_set_0_fifo_top_reuse_hit)) : umma_instr_mb_a_set_0_available;
+                                           umma_instr_mb_a_set_0_available_pop_set ? (umma_instr_set_0_fifo_top_type & (!umma_instr_set_0_fifo_top_reuse_hit) & (!umma_a_read_ctrl_set_0_fifo_empty)) : umma_instr_mb_a_set_0_available;
 wire umma_instr_mb_a_set_0_available_reg_en = umma_instr_mb_a_set_0_available_clr | umma_instr_mb_a_set_0_available_pop_set | umma_instr_mb_a_set_0_available_push_set;
 gc_dren_reg #(1, 1'd0)
 umma_instr_mb_a_set_0_available_reg(
@@ -1182,12 +1182,12 @@ umma_instr_mb_a_set_0_available_reg(
 );
 
 wire umma_instr_mb_a_set_1_available;
-wire umma_instr_mb_a_set_1_available_clr = umma_a_mb_info_update_valid & umma_a_mb_set_id & (!umma_a_mb_reuse_hit) & (umma_a_mb_update_entry_id == umma_instr_mb_a_set_1_entry_id);
+wire umma_instr_mb_a_set_1_available_clr = umma_a_mb_info_update_valid & umma_a_mb_set_id & (!umma_a_mb_reuse_hit) & (!umma_a_read_ctrl_set_1_fifo_empty) & (umma_a_mb_update_entry_id == umma_instr_mb_a_set_1_entry_id);
 wire umma_instr_mb_a_set_1_available_push_set = (umma_a_read_ctrl_set_1_fifo_push & umma_a_read_ctrl_set_1_fifo_empty);
 wire umma_instr_mb_a_set_1_available_pop_set = (umma_a_read_ctrl_set_1_fifo_pop_flop & (!umma_a_read_ctrl_set_1_fifo_empty));
 wire umma_instr_mb_a_set_1_available_nxt = umma_instr_mb_a_set_1_available_clr ? 1'b0 : 
                                            umma_instr_mb_a_set_1_available_push_set ? (umma_instr_aloc & (!umma_instr_a_reuse_hit)) :
-                                           umma_instr_mb_a_set_1_available_pop_set ? (umma_instr_set_1_fifo_top_type & (!umma_instr_set_1_fifo_top_reuse_hit)) : umma_instr_mb_a_set_1_available;
+                                           umma_instr_mb_a_set_1_available_pop_set ? (umma_instr_set_1_fifo_top_type & (!umma_instr_set_1_fifo_top_reuse_hit) & (!umma_a_read_ctrl_set_1_fifo_empty)) : umma_instr_mb_a_set_1_available;
 wire umma_instr_mb_a_set_1_available_reg_en = umma_instr_mb_a_set_1_available_clr | umma_instr_mb_a_set_1_available_pop_set | umma_instr_mb_a_set_1_available_push_set;
 gc_dren_reg #(1, 1'd0)
 umma_instr_mb_a_set_1_available_reg(
@@ -1590,6 +1590,7 @@ wire [1:0] oldest_instr_b_simple_age = (oldest_instr_b_entry_id == 2'b0) ? umma_
 wire umma_dbg_b_instr_valid;
 wire umma_dbg_b_reuse_hit_valid;
 wire [$pc_width-1:0] umma_dbg_b_reuse_hit_PC_plus_one;
+wire [",$b_buf_sel_bit_width-1,":0] umma_b_buffer_p_buf_sel;
 `endif
 
 /*gc_ppu_mma_b_read_ctrl AUTO_TEMPLATE(
@@ -1627,22 +1628,20 @@ gc_ppu_mma_b_read_ctrl u_b_read_ctrl(
    .umma_dbg_b_instr_valid (umma_dbg_b_instr_valid),
    .umma_dbg_b_reuse_hit_valid (umma_dbg_b_reuse_hit_valid),
    .umma_dbg_b_reuse_hit_PC_plus_one (umma_dbg_b_reuse_hit_PC_plus_one),
+   .ppu2l1lstx_rd_b_req_PC_plus_one (ppu2l1lstx_rd_b_req_PC_plus_one),
+   .ppu2l1lstx_rd_b_req_wr_valid (ppu2l1lstx_rd_b_req_wr_valid),
+   .ppu2l1lstx_rd_b_req_normal_wr_addr (ppu2l1lstx_rd_b_req_normal_wr_addr),
+   .ppu2l1lstx_rd_b_req_shift_wr_addr (ppu2l1lstx_rd_b_req_shift_wr_addr),
+   .ppu2l1lstx_rd_b_req_normal_wr_quadrant_id (ppu2l1lstx_rd_b_req_normal_wr_quadrant_id),
+   .ppu2l1lstx_rd_b_req_shift_wr_quadrant_id (ppu2l1lstx_rd_b_req_shift_wr_quadrant_id),
+   .ppu2l1lstx_rd_b_req_is_normal_flag (ppu2l1lstx_rd_b_req_is_normal_flag),
+   .ppu2l1lstx_rd_b_req_is_shift_flag (ppu2l1lstx_rd_b_req_is_shift_flag),
+   .umma_b_buffer_p_buf_sel (umma_b_buffer_p_buf_sel),
    `endif
 
 /*AUTOINST*/
    
    );
-
-`ifdef VIVANTE_DV_DEBUG
-assign ppu2l1lstx_rd_b_req_wr_valid = umma_b_buffer_wr_addr_fifo_push;
-assign ppu2l1lstx_rd_b_req_normal_wr_addr = umma_b_buffer_normal_wr_addr;
-assign ppu2l1lstx_rd_b_req_shift_wr_addr = umma_b_buffer_shift_wr_addr;
-assign ppu2l1lstx_rd_b_req_normal_wr_quadrant_id = umma_b_buffer_normal_wr_quadrant_id;
-assign ppu2l1lstx_rd_b_req_shift_wr_quadrant_id = umma_b_buffer_shift_wr_quadrant_id;
-assign ppu2l1lstx_rd_b_req_is_normal_flag = umma_b_buffer_is_normal;
-assign ppu2l1lstx_rd_b_req_is_shift_flag = umma_b_buffer_is_shift;
-assign ppu2l1lstx_rd_b_req_PC_plus_one = ppu2l1lstx_rd_b_req_pkt.PC_plus_one;
-`endif
 ";
 
 print "
@@ -3255,4 +3254,3 @@ endmodule
 ";
 
 print Standard_Footer();
-
