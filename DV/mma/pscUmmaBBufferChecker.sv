@@ -44,6 +44,14 @@ class pscUmmaBBufferChecker;
         bit [3:0]     b_buf_sel_read_done;
     } bbuf_instr_t;
 
+    // One bit per available physical B sub-buffer, indexed by b0..b3.
+    typedef enum bit [3:0] {
+        B0       = 4'b0001,
+        B0B1     = 4'b0011,
+        B0B1B2B3 = 4'b1111
+    } b_physical_layout_t;
+    b_physical_layout_t physical_layout;
+
     bbuf_instr_t instr_info[int];
     int          instr_order[$];
     int          reuse_source_pc[int];
@@ -88,7 +96,7 @@ class pscUmmaBBufferChecker;
     alloc_evt_t alloc_q[$];
 
     // Complete debug-event snapshots, copied by value into one ordered queue.
-    // DEC uses addr[][0] and addr_mask=0001; CLEAR retains all four slots.
+    // DEC uses addr[][0] and addr_mask=8'h01; CLEAR retains all eight slots.
     typedef struct {
         int       pc;
         bit       is_shift;
@@ -118,6 +126,7 @@ class pscUmmaBBufferChecker;
         end
         instr_info.delete();
         instr_order.delete();
+        physical_layout = B0;
         reuse_source_pc.delete();
         reuse_match.delete();
         b_data_ready.delete();
@@ -183,18 +192,23 @@ class pscUmmaBBufferChecker;
         return lane * 4 + qppu_id;
     endfunction
 
-    // Walk back from pc to the most recent user of the same b_buf_sel[0].
+    // Walk back from pc to the most recent user of the same physical B sub-buffer.
     function int find_reuse_source(input int pc);
         int idx;
         int candidate_pc;
         int start_index = -1;
+        bit [1:0] sel_mask;
+        bit [1:0] p_buf_sel;
+        bbuf_instr_t prev, curr;
+        string diff = "";
 
-        if (!instr_info.exists(pc) || instr_order.size() < 2)
+        if (!instr_info.exists(pc)) begin
+            `uvm_info("B_BUFFER_CHECKER",
+                $sformatf("find_reuse_source MISS pc=%0d unregistered", pc), UVM_LOW)
             return -1;
+        end
 
-        if (!instr_info[pc].b_reuse || !instr_info[pc].ws || instr_info[pc].wg_cnt)
-            return -1;
-
+        curr = instr_info[pc];
         for (idx = instr_order.size() - 1; idx >= 0; idx--) begin
             if (instr_order[idx] == pc) begin
                 start_index = idx;
@@ -202,43 +216,99 @@ class pscUmmaBBufferChecker;
             end
         end
         if (start_index == -1) begin
-            `uvm_error("B_BUFFER_CHECKER", $sformatf("Can't find start_index for pc %0d", pc))
+            `uvm_error("B_BUFFER_CHECKER", $sformatf("find_reuse_source MISS pc=%0d missing from instr_order", pc))
             return -1;
         end
 
+        // Later instructions may already be registered when this verdict arrives.
+        if (start_index == 0) begin
+
+            `uvm_info("B_BUFFER_CHECKER",
+                $sformatf("find_reuse_source MISS pc=%0d first instruction", pc), UVM_LOW)
+            return -1;
+        end
+
+        // Use the committed layout for slot selection only.
+        case (physical_layout)
+            B0:       sel_mask = 2'b00;
+            B0B1:     sel_mask = 2'b01;
+            B0B1B2B3: sel_mask = 2'b11;
+            default: begin
+                `uvm_error("B_BUFFER_CHECKER",
+                    $sformatf("find_reuse_source pc=%0d invalid physical_layout=%b", pc, physical_layout))
+                return -1;
+            end
+        endcase
+        p_buf_sel = curr.b_buf_sel & sel_mask;
+
         for (idx = start_index - 1; idx >= 0; idx--) begin
             candidate_pc = instr_order[idx];
+            prev = instr_info[candidate_pc];
 
-            // Table 4-1: any change in these four fields invalidates all keeps.
-            if ((instr_info[candidate_pc].ws     != instr_info[pc].ws) ||
-                (instr_info[candidate_pc].wg_cnt != instr_info[pc].wg_cnt) ||
-                (instr_info[candidate_pc].sp     != instr_info[pc].sp) ||
-                (instr_info[candidate_pc].n_size != instr_info[pc].n_size)) begin
+            // Check global clear before skipping a different sub-buffer.
+            if (prev.ws != curr.ws)
+                diff = {diff, $sformatf(" ws=%0d->%0d", prev.ws, curr.ws)};
+            if (prev.wg_cnt != curr.wg_cnt)
+                diff = {diff, $sformatf(" wg_cnt=%0d->%0d", prev.wg_cnt, curr.wg_cnt)};
+            if (prev.sp != curr.sp)
+                diff = {diff, $sformatf(" sp=%0d->%0d", prev.sp, curr.sp)};
+            if (prev.n_size != curr.n_size)
+                diff = {diff, $sformatf(" n_size=%0d->%0d", prev.n_size, curr.n_size)};
+            if (diff != "") begin
+
                 `uvm_info("B_BUFFER_CHECKER",
-                    $sformatf("Reuse scan for pc %0d stopped at pc %0d (ws/wg_cnt/sp/n_size changed)",
-                              pc, candidate_pc), UVM_LOW)
+                    $sformatf("find_reuse_source MISS pc=%0d candidate_pc=%0d global_clear (candidate->current)%s",
+                              pc, candidate_pc, diff), UVM_LOW)
                 return -1;
             end
 
-            if (instr_info[candidate_pc].b_buf_sel[0] != instr_info[pc].b_buf_sel[0])
+            // Even a fresh read can change the layout, so check global clear first.
+            if (!curr.b_reuse || !curr.ws || curr.wg_cnt) begin
+                `uvm_info("B_BUFFER_CHECKER",
+                    $sformatf("find_reuse_source MISS pc=%0d ineligible b_reuse=%0b ws=%0b wg_cnt=%0b (required 1/1/0)",
+                              pc, curr.b_reuse, curr.ws, curr.wg_cnt), UVM_LOW)
+                return -1;
+            end
+
+            if ((prev.b_buf_sel & sel_mask) != p_buf_sel)
                 continue;
 
-            // Check the remaining reuse_index fields, including the full virtual ID.
-            // A miss on this latest record cannot fall back to an older keep.
-            if (!instr_info[candidate_pc].b_keep ||
-                (instr_info[candidate_pc].ppu_id       != instr_info[pc].ppu_id) ||
-                (instr_info[candidate_pc].group_id     != instr_info[pc].group_id) ||
-                (instr_info[candidate_pc].b_buf_sel    != instr_info[pc].b_buf_sel) ||
-                (instr_info[candidate_pc].kind         != instr_info[pc].kind) ||
-                (instr_info[candidate_pc].b_type       != instr_info[pc].b_type) ||
-                (instr_info[candidate_pc].m_size       != instr_info[pc].m_size) ||
-                (instr_info[candidate_pc].b_trans      != instr_info[pc].b_trans) ||
-                (instr_info[candidate_pc].swizzle_mode != instr_info[pc].swizzle_mode) ||
-                (instr_info[candidate_pc].max_shift    != instr_info[pc].max_shift))
+            // Report every mismatch on the latest matching sub-buffer.
+            if (!prev.b_keep)
+                diff = {diff, " candidate.b_keep=0 (required 1)"};
+            if (prev.ppu_id != curr.ppu_id)
+                diff = {diff, $sformatf(" ppu_id=%0d->%0d", prev.ppu_id, curr.ppu_id)};
+            if (prev.group_id != curr.group_id)
+                diff = {diff, $sformatf(" group_id=%0d->%0d", prev.group_id, curr.group_id)};
+            if (prev.b_buf_sel != curr.b_buf_sel)
+                diff = {diff, $sformatf(" b_buf_sel=%0d->%0d", prev.b_buf_sel, curr.b_buf_sel)};
+            if (prev.kind != curr.kind)
+                diff = {diff, $sformatf(" kind=%0d->%0d", prev.kind, curr.kind)};
+            if (prev.b_type != curr.b_type)
+                diff = {diff, $sformatf(" b_type=%0d->%0d", prev.b_type, curr.b_type)};
+            if (prev.m_size != curr.m_size)
+                diff = {diff, $sformatf(" m_size=%0d->%0d", prev.m_size, curr.m_size)};
+            if (prev.b_trans != curr.b_trans)
+                diff = {diff, $sformatf(" b_trans=%0d->%0d", prev.b_trans, curr.b_trans)};
+            if (prev.swizzle_mode != curr.swizzle_mode)
+                diff = {diff, $sformatf(" swizzle_mode=%0d->%0d", prev.swizzle_mode, curr.swizzle_mode)};
+            if (prev.max_shift != curr.max_shift)
+                diff = {diff, $sformatf(" max_shift=%0d->%0d", prev.max_shift, curr.max_shift)};
+            if (diff != "") begin
+                `uvm_info("B_BUFFER_CHECKER",
+                    $sformatf("find_reuse_source MISS pc=%0d candidate_pc=%0d layout=%s p_buf_sel=%0d (candidate->current)%s",
+                              pc, candidate_pc, physical_layout.name(), p_buf_sel, diff), UVM_LOW)
                 return -1;
+            end
 
+            `uvm_info("B_BUFFER_CHECKER",
+                $sformatf("find_reuse_source HIT pc=%0d source_pc=%0d b_buf_sel=%0d",
+                          pc, candidate_pc, curr.b_buf_sel), UVM_LOW)
             return candidate_pc;
         end
+        `uvm_info("B_BUFFER_CHECKER",
+            $sformatf("find_reuse_source MISS pc=%0d no earlier record with layout=%s p_buf_sel=%0d (scanned %0d)",
+                      pc, physical_layout.name(), p_buf_sel, start_index), UVM_LOW)
         return -1;
     endfunction
 
@@ -254,6 +324,7 @@ class pscUmmaBBufferChecker;
         input int pc,
         input bit rtl_reuse_hit
     );
+        int exp_source;
         if (!instr_info.exists(pc)) begin
             `uvm_info("B_BUFFER_CHECKER",
                 $sformatf("RTL B reuse verdict for unregistered pc %0d, skip", pc), UVM_LOW)
@@ -263,7 +334,6 @@ class pscUmmaBBufferChecker;
         // Independent expected value, derived only from the instruction
         // fields (b_reuse/b_keep) and the modelled keep state.
         begin
-            int exp_source;
             bit exp_hit;
             exp_source = find_reuse_source(pc);
             exp_hit    = (exp_source >= 0);
@@ -277,6 +347,7 @@ class pscUmmaBBufferChecker;
                     instr_info[pc].sp, instr_info[pc].n_size,
                     instr_info[pc].max_shift,
                     exp_source))
+                return;
             end
             else begin
                 `uvm_info("B_BUFFER_CHECKER", $sformatf(
@@ -285,17 +356,29 @@ class pscUmmaBBufferChecker;
             end
         end
 
+        // Commit layout only on an agreed miss, using the RTL verdict PC.
         if (!rtl_reuse_hit) begin
+            bbuf_instr_t curr;
+            curr = instr_info[pc];
+            // Table 4-1: n_size encodes N / 8.
+            physical_layout = B0;
+            if (curr.ws && !curr.wg_cnt) begin
+                if (!curr.sp && curr.n_size == 8)
+                    physical_layout = B0B1B2B3;
+                else if ((!curr.sp && curr.n_size == 16) || (curr.sp && curr.n_size == 8))
+                    physical_layout = B0B1;
+            end
+
             reuse_match[pc] = 1'b0;
             reuse_source_pc[pc] = -1;
             `uvm_info("B_BUFFER_CHECKER",
-                $sformatf("RTL B reuse MISS: pc %0d b_buf_sel %0d -> fresh full B read",
-                          pc, instr_info[pc].b_buf_sel), UVM_LOW)
+                $sformatf("RTL B reuse MISS: pc %0d b_buf_sel %0d -> fresh full B read physical_layout=%s",
+                          pc, curr.b_buf_sel, physical_layout.name()), UVM_LOW)
             return;
         end
 
         reuse_match[pc] = 1'b1;
-        reuse_source_pc[pc] = find_reuse_source(pc);
+        reuse_source_pc[pc] = exp_source;
         `uvm_info("B_BUFFER_CHECKER",
             $sformatf("RTL B reuse HIT: pc %0d b_buf_sel %0d -> source pc %0d",
                       pc, instr_info[pc].b_buf_sel, reuse_source_pc[pc]), UVM_LOW)
@@ -830,7 +913,7 @@ class pscUmmaBBufferChecker;
 
         evt.pc = dec_pc_plus_one;
         evt.is_shift = 1'b0;
-        evt.addr_mask = 4'b0001;
+        evt.addr_mask = 8'h01;
         evt.due_cycle = cycle_cnt + RELEASE_CHECK_DELAY;
         evt.quadrant_valid[0] = quad0_dec_valid;
         evt.quadrant_valid[1] = quad1_dec_valid;
@@ -922,7 +1005,7 @@ class pscUmmaBBufferChecker;
         evt.addr[3][6] = quad3_clear_addr_6;
         evt.addr[3][7] = quad3_clear_addr_7;
 
-        if (evt.quadrant_valid != 8'b00000000)
+        if (evt.quadrant_valid != 4'b0000)
             release_q.push_back(evt);
     endfunction
 
