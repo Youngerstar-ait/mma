@@ -1074,7 +1074,8 @@ class pscBaseSeq extends pscDefaultSeq;
                 ldgstl_b2b_pair_qppu_id = $urandom_range(0, 3);
             end
             if(m_plusargs.mma_seq_en)begin
-                if(m_plusargs.req_opcode[ii] inside {umma_opcodes})begin
+                if ((m_plusargs.req_opcode[ii] inside {umma_opcodes}) ||
+                    (m_plusargs.req_opcode[ii] == -1 && m_plusargs.is_umma_random_slot(ii))) begin
                     // GAC local BWG streaming advance (always on): when the
                     // current bwg_id has run out of instructions, advance the
                     // stream index (skipping zero-instruction ids) until one

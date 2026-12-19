@@ -764,6 +764,12 @@ print $fh <<'EOF';
     extern function new(string name = "pscPlusargs");
     extern function void get_plusargs();
     extern function void get_instruction();
+    // A -1 opcode must not route generic PPUSCTRL random traffic to MMA.
+    function bit is_umma_random_slot(int idx);
+        return mma_seq_en && (req_bus_id[idx] == pscvInstr) &&
+               (!ppusctrl_seq_en || opcode_filter_str == "umma");
+    endfunction
+
     extern function void apply_random_fields();
     extern function bit parse_num_list(string s, ref int q[$]);
     extern task pad2maxlen(ref int work_group_number_q[$],
@@ -1052,14 +1058,26 @@ function void pscPlusargs::apply_random_fields();
                 "b_trans":     req_b_trans[ii]   = -1;
                 "shape":       req_shape[ii]     = -1;
                 "multicast":   req_multicast[ii] = -1;
-                "opcode":      req_opcode_rand_en[ii] = 1'b1;
+                "opcode": begin
+                    req_opcode_rand_en[ii] = 1'b1;
+                    if (is_umma_random_slot(ii))
+                        req_opcode[ii] = -1;
+                end
                 "mode":        req_aloc[ii]      = -1;
                 "remote_state":       req_m_size[ii] = -1;
                 "peer_accept_state":  req_m_size[ii] = -1;
                 "local_ready":        req_m_size[ii] = -1;
                 "traffic_pattern":    req_m_size[ii] = -1;
-                "qppu_id":     req_qppu_id_rand_en[ii] = 1'b1;
-                "group_number":req_group_number_rand_en[ii] = 1'b1;
+                "qppu_id": begin
+                    req_qppu_id_rand_en[ii] = 1'b1;
+                    if (is_umma_random_slot(ii))
+                        req_qppu_id[ii] = -1;
+                end
+                "group_number": begin
+                    req_group_number_rand_en[ii] = 1'b1;
+                    if (is_umma_random_slot(ii))
+                        req_group_number[ii] = -1;
+                end
                 "only_ebb_flag":req_only_ebb_flag_rand_en[ii] = 1'b1;
                 "src0_ext":    req_src0_ext_rand_en[ii] = 1'b1;
                 "src1_ext":    req_src1_ext_rand_en[ii] = 1'b1;
