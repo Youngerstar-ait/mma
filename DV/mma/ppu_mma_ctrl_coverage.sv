@@ -1977,9 +1977,11 @@ module ppu_mma_ctrl_coverage(
                     if (qi >= 0) begin
                         async_to_umma_producer_type = (async_q[qi].opcode == OP_MBSHIFT) ? 1 : 0;
                         async_to_umma_wgcnt   = async_q[qi].wg_cnt;
-                        consumer_sparse_enable    = inst_dec.sp;
-                        consumer_block_scaling_enable    = (inst_dec.bs != 2'd0);
-                        consumer_reuse_profile = {inst_dec.a_reuse, inst_dec.b_reuse};
+                        // Use the accepted consumer before inst_dec updates. A is bit 0.
+                        consumer_sparse_enable = umma_instr_bundle_i.g_umma.sp;
+                        consumer_block_scaling_enable = (umma_instr_bundle_i.g_umma.bs != 2'd0);
+                        consumer_reuse_profile = {umma_instr_bundle_i.g_umma.b_reuse,
+                                                  umma_instr_bundle_i.g_umma.a_reuse};
                         dependency_gate_active = 1'b1;
                         u_cg_dep_async_to_umma.sample();
                     end
