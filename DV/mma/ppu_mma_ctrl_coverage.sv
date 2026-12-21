@@ -495,11 +495,12 @@ module ppu_mma_ctrl_coverage(
     inst_dec_t b_d0_instr_info;
     inst_common_t b_d0_common;
     logic [2:0] b_d0_dmode;
-    logic b_d0_a_reuse_hit, b_d0_entry_ok, b_d0_entry_live, b_d0_reuse_hit;
+    logic [3:0]  b_chain_reuse_hits;
+    logic b_d0_a_reuse_hit, b_d0_entry_ok, b_d0_reuse_hit;
     always_comb begin
         b_d0_instr_info = '0; b_d0_common = '0; b_d0_dmode = '0;
         b_d0_a_reuse_hit = 1'b0; b_d0_entry_ok = 1'b0;
-        b_d0_entry_live = 1'b0; b_d0_reuse_hit = 1'bx;
+        b_d0_reuse_hit = 1'bx;
         if ((b_d0_valid === 1'b1) && !$isunknown(b_d0_entry_id) &&
             !$isunknown(b_instr_p_buf_sel) && (b_d0_entry_id < 2'd3) &&
             (umma_entry_cov[b_d0_entry_id].valid === 1'b1)) begin
@@ -508,12 +509,6 @@ module ppu_mma_ctrl_coverage(
             b_d0_dmode = umma_entry_cov[b_d0_entry_id].dmode;
             b_d0_a_reuse_hit = umma_entry_cov[b_d0_entry_id].a_reuse_hit;
             b_d0_entry_ok = 1'b1;
-            case (b_d0_entry_id)
-                2'd0: b_d0_entry_live = !entry_0_clear;
-                2'd1: b_d0_entry_live = !entry_1_clear;
-                2'd2: b_d0_entry_live = !entry_2_clear;
-                default: b_d0_entry_live = 1'b0;
-            endcase
             if (!$isunknown({b0_reuse_hit,b1_reuse_hit,b2_reuse_hit,b3_reuse_hit}))
                 b_d0_reuse_hit = b_chain_reuse_hits[b_instr_p_buf_sel];
         end
@@ -544,7 +539,6 @@ module ppu_mma_ctrl_coverage(
     // physical one.
     logic [1:0]  b_chain_prev_p_buf_sel;
     longint unsigned b_instr_chain_len;
-    logic [3:0]  b_chain_reuse_hits;
     logic        b_instr_chain_match;
     logic        b_buf_switch_reuse_match;
     logic [3:0]  b_reuse_seen_bufs;
@@ -789,22 +783,33 @@ module ppu_mma_ctrl_coverage(
     logic [1:0]   a_missed_resource, a_chain_resource;
     int unsigned  a_resource_chain_length;
     logic         dependency_gate_active;
-    logic         ab_prev_entry_live;
+    // Last instruction that requested keep on each selected physical B buffer.
+    // Buffer invalidation changes reuse hits, independent of entry lifetime.
+    typedef struct packed {
+        logic       valid;
+        logic [1:0] entry_id;
+        logic       alive;
+    } b_keep_owner_t;
+    b_keep_owner_t b_keep_owner [0:3];
+    wire [2:0] b_owner_clear = {entry_2_clear, entry_1_clear, entry_0_clear};
+    wire ab_prev_entry_live = b_keep_owner[b_instr_p_buf_sel].valid &&
+                              b_keep_owner[b_instr_p_buf_sel].alive;
 
-    // ev_umma_accept is the registered raw valid from the preceding cycle.
-    // umma_accept_entry_id_q holds that instruction's allocation entry ID.
-    // Evaluate before NBA updates; a clear on this edge is not counted live.
-    always_comb begin
-        ab_prev_entry_live = 1'b0;
-        if (ev_umma_accept === 1'b1) begin
-            case (umma_accept_entry_id_q)
-                2'd0: ab_prev_entry_live = umma_entry_cov[0].valid & ~entry_0_clear;
-                2'd1: ab_prev_entry_live = umma_entry_cov[1].valid & ~entry_1_clear;
-                2'd2: ab_prev_entry_live = umma_entry_cov[2].valid & ~entry_2_clear;
-                default: ab_prev_entry_live = 1'bx;
-            endcase
-        end else if (ev_umma_accept !== 1'b0) begin
-            ab_prev_entry_live = 1'bx;
+    // Sample the old owner at D0. Clears and new keeps take effect after sampling.
+    // Reallocating a cleared entry cannot revive its previous owner.
+    always @(posedge clk) begin
+        for (int p = 0; p < 4; p++) begin
+            if (!reset_) begin
+                b_keep_owner[p] <= '0;
+            end else if (b_d0_entry_ok && (b_instr_p_buf_sel == p[1:0]) &&
+                         (b_d0_instr_info.b_keep === 1'b1)) begin
+                b_keep_owner[p].valid    <= 1'b1;
+                b_keep_owner[p].entry_id <= b_d0_entry_id;
+                b_keep_owner[p].alive    <= !b_owner_clear[b_d0_entry_id];
+            end else if (b_keep_owner[p].valid &&
+                         b_owner_clear[b_keep_owner[p].entry_id]) begin
+                b_keep_owner[p].alive <= 1'b0;
+            end
         end
     end
     int unsigned ls_request_arbitration_state;
@@ -3541,7 +3546,7 @@ covergroup cg_umma_ab_reuse;
         bins a_hit_b_miss = {2'b10};
         bins a_miss_b_hit = {2'b01};
     }
-    cp_prev_entry_live : coverpoint b_d0_entry_live {
+    cp_prev_entry_live : coverpoint ab_prev_entry_live {
         bins no_live_prev = {1'b0};
         bins live_prev    = {1'b1};
     }
@@ -4526,7 +4531,7 @@ endgroup : cg_umma_ppu2peer_req
                 u_cg_b_dmode_buf_sel.sample();
             if ((b_d0_entry_ok === 1'b1) && b_buf_switch_reuse_match)
                 u_cg_b_buf_switch_reuse.sample();
-            // Every valid dual-reuse instruction, using same-cycle RTL hits.
+            // A hit saved at allocation, B hit and previous keep owner sampled at D0.
             if ((b_d0_entry_ok === 1'b1) &&
                 (b_d0_instr_info.a_reuse === 1'b1) &&
                 (b_d0_instr_info.b_reuse === 1'b1) &&
