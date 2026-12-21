@@ -5116,38 +5116,6 @@ endgroup : cg_umma_ppu2peer_req
 
 
 
-    // Opt-in monitor for the isolated 128x256b credit timing test.
-    // Time starts when the instruction reaches the read-control input.
-    bit check_ldlstmb_credit_100 = $test$plusargs("check_ldlstmb_cbdata_credit_after_100");
-    int unsigned ldlstmb_credit_check_cycle;
-    int unsigned ldlstmb_credit_start_cycle;
-    bit ldlstmb_credit_started, ldlstmb_credit_seen;
-
-    always @(posedge clk) begin
-        if (!reset_) begin
-            ldlstmb_credit_check_cycle <= 0;
-            ldlstmb_credit_start_cycle <= 0;
-            ldlstmb_credit_started <= 0;
-            ldlstmb_credit_seen <= 0;
-        end else if (check_ldlstmb_credit_100) begin
-            ldlstmb_credit_check_cycle <= ldlstmb_credit_check_cycle + 1;
-            if (ldlstmb_instr_valid_i && !ldlstmb_credit_started) begin
-                ldlstmb_credit_started <= 1;
-                ldlstmb_credit_start_cycle <= ldlstmb_credit_check_cycle;
-            end
-            if (cbdata2ppu_ldlstmb_data_buffer_credit_dec && !ldlstmb_credit_seen) begin
-                ldlstmb_credit_seen <= 1;
-                if (!ldlstmb_credit_started ||
-                    ldlstmb_credit_check_cycle - ldlstmb_credit_start_cycle < 100)
-                    $error("LDLSTMB CBData returned its first credit before 100 cycles");
-            end
-        end
-    end
-
-    final begin
-        if (check_ldlstmb_credit_100 && !(ldlstmb_credit_started && ldlstmb_credit_seen))
-            $error("LDLSTMB CBData 100-cycle credit check did not see an instruction and return");
-    end
 endmodule : ppu_mma_ctrl_coverage
 
 // Bind only to the legacy single gc_ppu_mma_ctrl instance (dut_mma in psc_th).

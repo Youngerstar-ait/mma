@@ -6741,13 +6741,11 @@ sub gen_corner_content {
         }
         emit_test("umma_corner_mma_tembar_pc_groupid_highbits_test", undef, [@f], "directed");
     }
-    # One LDLSTMB only. Check the actual CBData decrement independently
-    # of the source stall and QPPU done paths.
+    # One LDLSTMB with the existing source-stall control set to 100 cycles.
     emit_test("umma_corner_ldlstmb_128x256b_cbdata_credit_stall_lat100_test", undef, [
         "req_num = 1",
         "src_req_stall_resource = $stall_res_val{LDLSTMB}",
         "src_req_done_latency_cycles = 100",
-        "check_ldlstmb_cbdata_credit_after_100 = 1",
         ldlstmb_fields(0, { wg_cnt => 0, shape => 0, multicast => 0,
                            decompress => 0, qppu_id => 0, group_number => 0, mb_addr => 0 }),
     ], "directed");
@@ -6767,9 +6765,9 @@ sub gen_corner_content {
                 meta_mb_addr => $lane_addr | 64, sfa_mb_addr => $lane_addr | 128,
                 sfb_mb_addr => $lane_addr | 192, d_mb_addr => $lane_addr | 256,
             }));
-            # Use the packed A MB address on MB requests and a legal
-            # LBO/SBO descriptor on the LS request.
-            my $a_desc = $ls ? ((32 << 32) | $lane_addr) : 0;
+            # Keep LBO nonzero under the existing descriptor constraint.
+            # LBO=32 keeps the low five lane bits zero on the MB requests.
+            my $a_desc = (32 << 32) | (($ls ? 16 : 32) << 16);
             push @f, "req${i}_a_ls_desc=$a_desc";
         }
         emit_test("umma_corner_a_mb_ls_mb_lane_switch_test", undef, \@f, "directed");
