@@ -944,7 +944,13 @@ module ppu_mma_ctrl_coverage(
     // instruction's uop_id sequence (lowest / middle / highest) was blocked.
     int unsigned  stalled_uop_id_position;
     int unsigned  stalled_uop_id_value;
-    int unsigned  stalled_qppu_id;
+    // R44: intended destinations of the checked real uop. Partial warm-up
+    // and ramp-down masks are for dummy issues, not this stalled candidate.
+    wire uu_stall_d2x2 = blk_local ? uop_instr_local_d_2x2_flop :
+                                     uop_instr_remote_d_2x2_flop;
+    wire uu_stall_upper_pair = blk_local ? ppu_id_rtl : ~ppu_id_rtl;
+    wire [3:0] stalled_qppu_mask = uu_stall_d2x2 ?
+        (uu_stall_upper_pair ? 4'b1100 : 4'b0011) : 4'b1111;
     // NOTE: dmode is NOT carried in the RTL wb vector and the uop-level
     // compare has no dmode term, so the instruction-level overlap and the
     // dmode pair are computed at umma_instr_valid time from the entry shadow
@@ -1110,7 +1116,6 @@ module ppu_mma_ctrl_coverage(
             umma_to_umma_instruction_overlap_class = -1;
             stalled_uop_id_position <= 0;
             stalled_uop_id_value <= 0;
-            stalled_qppu_id <= 0;
             consumer_dmode = 3'd0;
             producer_dmode = 3'd0;
             blocking_instruction_entry_id = -1;
@@ -3899,12 +3904,13 @@ covergroup cg_dep_umma_to_umma;
     }
     // per-QPPU sweep of the blocked uop_id position: every QPPU must see the
     // stall at the lowest, a middle and the highest uop_id.
-    //   0=qppu0 1=qppu1 2=qppu2 3=qppu3
-    cp_stalled_qppu_id : coverpoint stalled_qppu_id {
-        bins qppu0 = {0};
-        bins qppu1 = {1};
-        bins qppu2 = {2};
-        bins qppu3 = {3};
+    // Intentional overlap: one sample credits every targeted QPPU and its
+    // position cross while the other coverpoints count the stall only once.
+    cp_stalled_qppu_id : coverpoint stalled_qppu_mask {
+        wildcard bins qppu0 = {4'b???1};
+        wildcard bins qppu1 = {4'b??1?};
+        wildcard bins qppu2 = {4'b?1??};
+        wildcard bins qppu3 = {4'b1???};
     }
     cx_qppu_id_with_uop_id_position : cross cp_stalled_qppu_id, cp_stalled_uop_id_position;
     // exact uop_id values seen for a blocked uop (demonstrates the sweep
@@ -5003,12 +5009,6 @@ endgroup : cg_umma_ppu2peer_req
                             stalled_uop_id_value = sid;
                             stalled_uop_id_position   = slast       ? 2 :
                                                   (sid == 6'd0) ? 0 : 1;
-                            // QPPU id: local stream serves the qppu 0/1 pair,
-                            // remote stream the qppu 2/3 pair; ppu_id picks
-                            // inside the pair (each PPU has its own 4 QPPUs).
-                            stalled_qppu_id = blk_local ?
-                                             (ppu_id_rtl ? 0 : 1) :
-                                             (ppu_id_rtl ? 2 : 3);
                         end
                         // wgcnt pairing and dmode pairing are instruction-level
                         // dimensions (see cg_dep_umma_to_umma_instr): the uop
