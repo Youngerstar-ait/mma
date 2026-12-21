@@ -1,0 +1,1346 @@
+//=============================================================================
+// Project  : ppus_ctrl
+//
+// File Name: psc_qppu_ctrl_driver.sv
+//
+//
+// Version:   Version 2.0
+//
+// Code created  on Wed Mar  4 15:26:20 2026
+//=============================================================================
+// Description: Driver for pscQppuCtrl
+//=============================================================================
+
+`ifndef PSCQPPUCTRL_DRIVER_SV
+`define PSCQPPUCTRL_DRIVER_SV
+
+virtual class pscQppuCtrlBarrierGate extends uvm_object;
+    protected bit wg_ready[64];
+
+    function new(string name = "pscQppuCtrlBarrierGate");
+        super.new(name);
+    endfunction
+
+    function void close_wg(psctWgId wg_id);
+        wg_ready[wg_id] = 0;
+    endfunction
+
+    pure virtual function void sample_inputs();
+
+    function bit can_send(psctWgId wg_id);
+        sample_inputs();
+        return wg_ready[wg_id];
+    endfunction
+endclass : pscQppuCtrlBarrierGate
+
+class pscQppuCtrlInstrScheduler extends uvm_object;
+
+    bit name_barr_alloc_done[psctNameBarr];
+    int credit[psceInstrType];
+    pscQppuCtrlTran prefetch_q[$];
+    pscQppuCtrlTran per_sg_instr_q[psctSgId][$];
+    pscQppuCtrlTran per_sg_issue_order_q[psctSgId][$];
+    pscQppuCtrlTran issue_ready_q[psceInstrType][$];
+    pscQppuCtrlTran issue_delay_q[psceInstrType][$];
+    pscQppuCtrlTran barrier_q[$];
+    // Only updates already driven to Barrier can match a depcnt return.
+    static grpsch2barrier_update_t per_qppu_bar_depcnt_q[psctQppuId][$];
+    // Includes updates still waiting in barrier_q so MOVB2G waits for them too.
+    static int unsigned bar_depcnt_q[psctNameBarr];
+    pscsNBStatus name_barrier[psctNameBarr];
+    pscsGroupStatus group_status[psctSgId];
+    pscSingleton psc_singleton;
+
+    extern function new(string name = "");
+
+    function void transprefetch(pscQppuCtrlTran req);
+        per_sg_instr_q[req.instr_info.group_number].push_back(req);
+        req.assign_layout_fields();
+    endfunction
+
+    function void issue_delay_q_push(pscQppuCtrlTran req);
+        int cap_time;
+        pscQppuCtrlTran trans;
+        trans = new("tran");
+        $cast(trans, req.clone());
+        trans.trans_time = int'($time);
+        per_sg_issue_order_q[trans.instr_info.group_number].push_back(trans);
+        issue_delay_q[trans.instr_type].push_back(trans);
+    endfunction
+
+    function bit sg_issue_order_ready(pscQppuCtrlTran req);
+        psctSgId sg_id;
+        sg_id = req.instr_info.group_number;
+        if (per_sg_issue_order_q[sg_id].size() == 0)
+            return 1'b0;
+        return (per_sg_issue_order_q[sg_id][0] == req);
+    endfunction
+
+    function void sg_issue_complete(pscQppuCtrlTran req);
+        psctSgId sg_id;
+        sg_id = req.instr_info.group_number;
+        if (!sg_issue_order_ready(req)) begin
+            `uvm_error("PSC_SG_ISSUE_ORDER", $sformatf(
+                "Instruction completed out of SG program order: sg=%0d pc=%0d",
+                sg_id, req.instr_info.pcplus1))
+            return;
+        end
+        void'(per_sg_issue_order_q[sg_id].pop_front());
+    endfunction
+
+    function void bar_depcnt_reserve(psctNameBarr barrier_id);
+        bar_depcnt_q[barrier_id]++;
+    endfunction
+
+    function void bar_depcnt_dec(psctQppuId qppu_id, barrier2grpsch_dep_cnt_dec_t dec_pkt);
+        grpsch2barrier_update_t update_pkt;
+        psctNameBarr barrier_id;
+        // The return packet identifies the SG and depcnt slot on this QPPU.
+        // For repeated keys, match the oldest driven update with that key.
+        for (int idx = 0; idx < per_qppu_bar_depcnt_q[qppu_id].size(); idx++) begin
+            update_pkt = per_qppu_bar_depcnt_q[qppu_id][idx];
+            if ((update_pkt.group_number == dec_pkt.group_number) &&
+                (update_pkt.dep_id == dec_pkt.dep_id)) begin
+                barrier_id = update_pkt.id;
+                if (!bar_depcnt_q.exists(barrier_id) || (bar_depcnt_q[barrier_id] == 0)) begin
+                    `uvm_error(get_type_name(), $sformatf(
+                        "[QPPU CTRL] Invalid barrier depcnt accounting: qppu_id=%0d barrier_id=%0d pending_num=%0d",
+                        qppu_id, barrier_id, bar_depcnt_q[barrier_id]))
+                    return;
+                end
+                per_qppu_bar_depcnt_q[qppu_id].delete(idx);
+                bar_depcnt_q[barrier_id]--;
+                return;
+            end
+        end
+        `uvm_error(get_type_name(), $sformatf(
+            "[QPPU CTRL] No driven barrier matches depcnt return: qppu_id=%0d group_number=%0d dep_id=%0d outstanding=%0d",
+            qppu_id, dec_pkt.group_number, dec_pkt.dep_id, per_qppu_bar_depcnt_q[qppu_id].size()))
+    endfunction
+
+    function bit movb2g_depcnt_clear(psctNameBarr barrier_id);
+        return !bar_depcnt_q.exists(barrier_id) || (bar_depcnt_q[barrier_id] == 0);
+    endfunction
+
+    function bit barrier_deallocate(psctNameBarr id); //check barrier status check whether the NB has been allocated before
+        foreach(group_status[sid])begin
+            if(group_status[sid].barr_alloc_status == needBarrClear)begin
+                if(group_status[sid].nb_id == id)
+                    group_status[sid].barr_alloc_status = barrClearDone;
+            end
+        end
+    endfunction
+
+    function psctSgVec group_reschk(); //1. reschk group alloc don
+        int  win_sg_id = -1, max_valid_sg;
+        int current_instr_id = `PSC_MAX_INSTR_NUM;
+        bit arb_valid_req[psctSgId] ,arb_valid;
+        psctSgVec group_check_pass_vec;
+        foreach (per_sg_instr_q[sid]) begin
+            if ((per_sg_instr_q[sid].size() > 0) && (group_status[sid].sg_alloc_status == sgAllocDone)
+                //&& (group_status[sid].barr_alloc_status == barrClearDone)
+                ) begin
+                group_check_pass_vec[sid] = 1;
+                 //TODO Add checkpass for movg2g/movb2g etc
+                if(per_sg_instr_q[sid][0].last_instr_of_sg)begin // need allocate new group if is last instr of sg
+                    group_status[sid].sg_alloc_status = waitGroupTermi; //Pending next instruction of this sg
+                end
+                //update barrier pending staut
+                if(per_sg_instr_q[sid][0].opcode == OPCODE_BARRIER)begin // if barrier,check the barrier inflight status
+                    pscQppuCtrlTran req;
+                    req = per_sg_instr_q[sid][0];
+                    if(req.relax == 0)
+                        group_status[sid].barr_alloc_status = needBarrClear;
+                    else
+                        group_status[sid].barr_alloc_status = barrClearDone;
+
+                    group_status[sid].nb_id = req.grpsch2barrier_pkt.id;
+                    `uvm_info(get_type_name(), $sformatf("[QPPU DRV] beDrv:This req start barrier pending: %s", req.sprint()), UVM_LOW)
+                end
+                else
+                    group_status[sid].barr_alloc_status = barrClearDone;
+            end
+            else begin
+                group_check_pass_vec[sid] = 0;
+            end
+        end
+        return group_check_pass_vec;
+    endfunction
+
+    function int abitration_alloc_barr();
+        int win_sg_id = -1, max_valid_sg;
+        int current_instr_id = -1;
+        bit arb_valid_req[psctSgId], arb_valid;
+        foreach (per_sg_instr_q[sid]) begin
+            if (per_sg_instr_q[sid].size() > 0 && (group_status[sid].sg_alloc_status == sgAllocDone)) begin
+                arb_valid_req[sid] = 1;
+                max_valid_sg = sid;
+                win_sg_id = sid;
+                current_instr_id = per_sg_instr_q[sid][0].instr_info.pcplus1;
+            end
+            else begin
+                arb_valid_req[sid] = 0;
+            end
+            arb_valid |= arb_valid_req[sid];
+        end
+        return 0 ;
+    endfunction
+
+    function int arbitration_alloc_sg(); //return the sg need gac allocation
+        int  win_sg_id = -1, max_valid_sg;
+        int current_instr_id = -1;
+        bit arb_valid_req[psctSgId] ,arb_valid;
+        //per cycle
+        foreach (per_sg_instr_q[sid]) begin
+            if (per_sg_instr_q[sid].size() > 0 && (group_status[sid].sg_alloc_status == needGacAlloc)) begin
+                arb_valid_req[sid] = 1;
+                max_valid_sg = sid;
+                win_sg_id = sid;
+                current_instr_id = per_sg_instr_q[sid][0].instr_info.pcplus1;
+            end
+            else begin
+                arb_valid_req[sid] = 0;
+            end
+            arb_valid  |= arb_valid_req[sid];
+        end
+        //find the smallest instrid
+        for(int i = max_valid_sg ; i >= 0 ; i --)begin
+            if(arb_valid_req[i])begin
+                if(current_instr_id > per_sg_instr_q[i][0].instr_info.pcplus1)begin
+                    current_instr_id = per_sg_instr_q[i][0].instr_info.pcplus1;
+                    win_sg_id        = i;
+                end
+            end
+        end
+        if(win_sg_id != -1)begin
+            group_status[win_sg_id].sg_alloc_status = waitGacAlloc;
+        end
+        return win_sg_id; //This instruciton'sg need gac allocation
+    endfunction
+
+    function bit instruction_credit_ready(psceInstrType tid, pscQppuCtrlTran req);
+        psctBarrierID barrier_id;
+        barrier_id = req.instr_info.barrier_base + req.imm32;
+        if ((req.opcode == OPCODE_G_MOVB2G_V) && !movb2g_depcnt_clear(barrier_id)) begin
+            `uvm_info(get_type_name(), $sformatf("[QPPU CTRL] Hold MOVB2G until all barrier depcnt returns: barrier_id=%0d pending_num=%0d",
+                barrier_id, bar_depcnt_q[barrier_id]), UVM_LOW)
+            return 1'b0;
+        end
+        if (req.opcode == OPCODE_EXIT) begin
+            return ((!req.instr_info.wait_fence_flag || (credit[pscvMEM] > 0)) &&
+                    (credit[req.instr_info.slow_fcu_flag ? pscvFCU : pscvBWGBAR] > 0));
+        end
+        if (req.instr_info.only_ebb_flag == 1'b1) begin
+            return (credit[pscvFCU] > 0);
+        end
+        if (req.opcode == OPCODE_BARRIER) begin
+            return ((!req.instr_info.wait_fence_flag || (credit[pscvMEM] > 0)) &&
+                    (!req.instr_info.slow_fcu_flag || (credit[pscvFCU] > 0)));
+        end
+        // TEMBAR uses its existing singleton path, but must obey SG order too.
+        if (req.opcode == OPCODE_G_TEMBAR)
+            return 1'b1;
+        if (req.ctrl_bundle.ebb) begin
+            if (tid inside {pscvNoCB, pscvBWGBAR, pscvMOVS2G, pscvSchTembar})
+                return (credit[pscvFCU] > 0);
+            return (credit[pscvFCU] && credit[tid]);
+        end
+        return (credit[tid] > 0);
+    endfunction
+
+    function int ready_instruction_arbitration(output int grant_queue_idx);
+        int grant_instr_type = -1;
+        int current_instr_id = 0;
+        int temp_instr_id;
+        pscQppuCtrlTran candidate;
+        grant_queue_idx = -1;
+        for (psceInstrType tid = tid.first(); ; tid = tid.next()) begin
+            for (int idx = 0; idx < issue_ready_q[tid].size(); idx++) begin
+                candidate = issue_ready_q[tid][idx];
+                if (!sg_issue_order_ready(candidate))
+                    continue;
+                if (!instruction_credit_ready(tid, candidate))
+                    continue;
+                temp_instr_id = candidate.instr_info.pcplus1;
+                if ((grant_instr_type < 0) || (temp_instr_id < current_instr_id)) begin
+                    grant_instr_type = int'(tid);
+                    grant_queue_idx = idx;
+                    current_instr_id = temp_instr_id;
+                end
+            end
+            if (tid == tid.last())
+                break;
+        end
+        return grant_instr_type;
+    endfunction
+
+    function pscQppuCtrlTran instruction_queue_pop(psctSgId group_number); //pop the allocate done data to
+        pscQppuCtrlTran grant_data;
+        grant_data = per_sg_instr_q[group_number].pop_front();
+        return grant_data;
+    endfunction
+endclass
+
+function pscQppuCtrlInstrScheduler::new(string name = "");
+    super.new(name);
+    psc_singleton = pscSingleton::get_instance();
+    for(psceInstrType t = t.first(); ;t= t.next())begin
+        case(t)
+            pscvFP64:credit[t] = `PSC_QPPU2CB_FP64_CREDIT;
+            pscvMEM:credit[t] = `PSC_QPPU2CB_MEM_CREDIT;
+            pscvFCU:credit[t] = `PSC_QPPU2CB_FCU_CREDIT;
+            pscvBarCtrl:credit[t] = `PSC_QPPU2CB_BAR_CTRL_CREDIT;
+            pscvDTF:credit[t] = `PSC_QPPU2CB_DTF_CREDIT;
+            pscvMOVS2G:credit[t] = `PSC_QPPU2CB_MOVS2G_CREDIT;
+            pscvBWGBAR:credit[t] = `PSC_QPPU2CB_BWGBAR_CREDIT;
+            pscvGRCNT:credit[t] = `PSC_QPPPU2CB_GRCNT_CREDIT;
+            pscvMBALLOC:credit[t] = `PSC_QPPU2CB_MBALLOC_CREDIT;
+        endcase
+        if (t == t.last())
+            break;
+    end
+endfunction : new
+
+class pscQppuCtrlDriver #(int QPPU_IDX = 0) extends uvm_driver #(pscQppuCtrlTran);
+    `uvm_component_param_utils(pscQppuCtrlDriver#(QPPU_IDX))
+    virtual pscQppuCtrlIf #(QPPU_IDX) vif;
+    virtual pscQppu2MmaIf #(QPPU_IDX) qppu2mma_vif;
+    uvm_analysis_imp #(pscQppuMmaTran, pscQppuCtrlDriver#(QPPU_IDX)) ppu2qppu_mon_imp;
+    pscQppuCtrlConfig #(QPPU_IDX) m_config;
+    pscQppuCtrlInstrScheduler instr_scheduler;
+    pscSingleton psc_singleton;
+    // Idle-DUT agent-set flag (env sets it at connect_phase): this driver
+    // only performs the all-zero reset on its vifs (do_reset re-applies the
+    // zeros on every reset negedge and nothing else writes these interface
+    // variables, so the idle instance's inputs stay 0 without the
+    // return-collect loops). It must NOT run the mma-side fork: the
+    // return_collect_done(pscvLdlstmb) loops would pop singleton
+    // ldlstmb_done_q entries that belong to the real PPU set.
+    bit idle_reset_only;
+    bit barrier_send_gate_error_reported;
+    bit grpcore_issue_rd_valid_dly[4];
+    psctGrData grpcore_issue_rd_data_dly[4];
+    // Random-case return-latency mode (only +random_test_mode=1 tests):
+    // every RTL return path below randomizes its per-event delay through
+    // rand_return_delay(). Directed/perf tests keep their fixed behavior.
+    // The umma uop done stays fixed 4 cycles by design contract.
+    pscPlusargs rd_plusargs;
+    bit rand_return_mode;
+    function int rand_return_delay(int min_d, int max_d);
+        if (!rand_return_mode || max_d <= min_d)
+            return min_d;
+        return $urandom_range(min_d, max_d);
+    endfunction
+    // Config-driven per-path done latencies (pscQppuCtrlConfig, plumbed from
+    // pscConfig via psc_env): -1 = per-event urandom (window above the path's
+    // base, random tests), any other value = fixed delay.
+    function int path_done_latency(int cfg_val, int base_d, int jitter_d);
+        if (cfg_val != -1)
+            return cfg_val;
+        if (!rand_return_mode || jitter_d <= 0)
+            return base_d;
+        return $urandom_range(base_d, base_d + jitter_d);
+    endfunction
+    // Single FIFO per trans type: wg_cnt travels inside each entry. The old
+    // per-wg_cnt split queues (taken_cnter/req) let a wg_cnt=0 reset/clear
+    // in the same timestep overwrite a pending wg_cnt=1 drive on the shared
+    // interface signal, and vice versa.
+    int ppu2qppumma_taken_cnter[psceQppuMmaTransType][$];
+    int ppu2qppumma_ldlstmb_mbshift_taken_cnter[psceQppuMmaTransType][bit][$];
+    pscQppuMmaTran ppu2qppumma_req[psceQppuMmaTransType][$];
+    pscQppuMmaTran ppu2qppumma_ldlstmb_mbshift_req[psceQppuMmaTransType][bit][$];
+    extern function new(string name, uvm_component parent);
+    extern task main_phase(uvm_phase phase);
+    extern task transprefetch();
+    extern task instruction_prepare();
+    extern task do_reset();
+    extern task pipeline_sim(int pop_time, int pop_gap, int trans_time, int trans_delay);
+    extern task instruction_delay(psceInstrType instr_type);
+    extern task instruction_issue();
+    extern task group_allocator();
+    extern task barrier_clear();
+    extern task qppu_tr_read();
+    extern task barrier_pending_release();
+    extern task credit_mon(psceInstrType instr_type, ref bit client_taken);
+    extern task return_collect_done(psceQppuMmaTransType t, bit wg_cnt = 0);
+    extern function return_collect_signal(psceQppuMmaTransType t, bit valid, maxDataWidth data_in, bit wg_cnt);
+    extern task  qppu_mma_return_taken(psceQppuMmaTransType t, bit wg_cnt = 0);
+    // Extra done-return delay for this QPPU (see mma_done_stagger_delay):
+    // QPPUs 1..3 add the stagger, QPPU0 adds stagger+extra so its done always
+    // retires last. Returns 0 when the stagger knob is off.
+    extern function int mma_done_stagger_cycles();
+    // Number of done pulses this QPPU should emit for one returned
+    // instruction (see mma_done_quota_en).
+    extern function int mma_done_quota();
+    int mma_done_quota_left = 0;
+    // Counts issued instructions so instruction_delay can insert the
+    // per-group gap (see mma_group_size / mma_group_gap_cycle).
+    int mma_group_instr_cnt = 0;
+    extern task qppu_mma_taken_signal(psceQppuMmaTransType t, bit valid, bit wg_cnt = 0);
+    extern task credit_decrease(pscQppuCtrlTran top_req);
+    extern function void check_phase(uvm_phase phase);
+    extern task bar_ctrl_drive();
+    extern function write(pscQppuMmaTran t);
+endclass : pscQppuCtrlDriver
+
+function void pscQppuCtrlDriver::check_phase(uvm_phase phase);
+    // Idle-DUT agent set: its scheduler queues are always empty (no
+    // stimulus ever runs); skip the checks to keep the report clean and to
+    // avoid touching anything shared.
+    if (idle_reset_only)
+        return;
+    `PSC_CHECK_FIFO_CLEAN("prefetch_q",instr_scheduler.prefetch_q)
+    `PSC_CHECK_FIFO_CLEAN("barrier_q", instr_scheduler.barrier_q)
+    `PSC_CHECK_FIFO_CLEAN(
+        $sformatf("per_qppu_bar_depcnt_q[%0d]", m_config.qppu_id),
+        instr_scheduler.per_qppu_bar_depcnt_q[m_config.qppu_id]
+    )
+    if (QPPU_IDX == 0) begin
+        foreach (instr_scheduler.bar_depcnt_q[barrier_id]) begin
+            if (instr_scheduler.bar_depcnt_q[barrier_id] != 0) begin
+                `uvm_error(get_type_name(),$sformatf("[QPPU CTRL] bar_depcnt_q is not clean: barrier_id=%0d pending_num=%0d",barrier_id,instr_scheduler.bar_depcnt_q[barrier_id]))
+            end
+        end
+    end
+    for(int i = 0; i < 32; i ++)
+        `PSC_CHECK_FIFO_CLEAN($sformatf("per_sg_instr_q[%0d]",i), instr_scheduler.per_sg_instr_q[i])
+    foreach (instr_scheduler.per_sg_issue_order_q[sg_id]) begin
+        `PSC_CHECK_FIFO_CLEAN($sformatf("per_sg_issue_order_q[%0d]", sg_id), instr_scheduler.per_sg_issue_order_q[sg_id])
+    end
+    for(psceInstrType i = i.first(); ; i = i.next())begin
+        `PSC_CHECK_FIFO_CLEAN($sformatf("issue_ready_q[%s]",i), instr_scheduler.issue_ready_q[i])
+        `PSC_CHECK_FIFO_CLEAN($sformatf("issue_delay_q[%s]",i), instr_scheduler.issue_delay_q[i])
+        if(i == i.last())
+            break;
+    end
+endfunction
+
+function pscQppuCtrlDriver::new(string name, uvm_component parent);
+    super.new(name, parent);
+    instr_scheduler = new("instr_scheduler");
+    ppu2qppu_mon_imp =new("ppu2qppu_mon_imp", this);
+    psc_singleton = pscSingleton::get_instance();
+    // Random-case return-latency mode: parse the plusargs once so every
+    // return path can check +random_test_mode (constructor-time parse keeps
+    // it out of the time-0 race with config_db).
+    rd_plusargs = new("rd_plusargs");
+    rand_return_mode = rd_plusargs.random_test_mode;
+
+    // for(psceQppuMmaTransType t=t.first();;t=t.next())begin
+    //     ppu2qppumma_req[t][0] = new();
+    //     ppu2qppumma_req[t][1] = new();
+    //     if(t == t.last())
+    //         break;
+    // end
+endfunction : new
+
+function pscQppuCtrlDriver::write(pscQppuMmaTran t);
+`uvm_info("[PSC_UMMA_CTRL]", $sformatf("drv:qppumma2ppumma_req %s , req info  \n%s", t.trans_type, t.sprint()), UVM_LOW)
+    t.cap_time = int'($time);
+    if(t.trans_type != pscvLdlstmbChekDep)
+        ppu2qppumma_req[t.trans_type].push_back(t);
+    else
+        ppu2qppumma_ldlstmb_mbshift_req[t.trans_type][t.wg_cnt].push_back(t);
+
+endfunction
+
+task pscQppuCtrlDriver::main_phase(uvm_phase phase);
+    `uvm_info(get_type_name(), "Starting main_phase", UVM_HIGH)
+    // Source-request stall-resource mapping: res 1..6 -> the matching
+    // MB-side return-path done latency. This driver serves the Sfa/Sfb/
+    // A-from-MB/B/Meta/Ldlstmb returns, so an active encoding only
+    // backpressures once the matching rd_done knob holds its returns. A
+    // knob the test set explicitly (not -1) keeps priority over the
+    // encoding; perf mode stays untouched (fixed-latency contract).
+    if (!m_config.perf_umma_on) begin
+        case (m_config.src_req_stall_resource)
+            1: if (m_config.mb_a_rd_done_latency == -1)
+                   m_config.mb_a_rd_done_latency = m_config.src_req_done_latency_cycles;
+            3: if (m_config.meta_rd_done_latency == -1)
+                   m_config.meta_rd_done_latency = m_config.src_req_done_latency_cycles;
+            4: if (m_config.sfa_rd_done_latency == -1)
+                   m_config.sfa_rd_done_latency = m_config.src_req_done_latency_cycles;
+            5: if (m_config.sfb_rd_done_latency == -1)
+                   m_config.sfb_rd_done_latency = m_config.src_req_done_latency_cycles;
+            6: if (m_config.ldlstmb_rd_done_latency == -1)
+                   m_config.ldlstmb_rd_done_latency = m_config.src_req_done_latency_cycles;
+            default: ;
+        endcase
+    end
+    fork
+        do_reset();
+        // Idle-DUT agent set (_2 = dut_dppu_2ppu_mma.u_ppu0 in legacy mode /
+        // dut_mma in dut_dppu_2ppu mode; _3 = u_ppu1 in legacy mode): do_reset
+        // alone keeps every driven input at 0. The stimulus/return-collect
+        // loops below must not run: they would consume singleton
+        // ldlstmb_done_q / ppu2qppumma_req entries owned by the real PPU set.
+        // grpsch and mma forks must be PARALLEL branches of the outer fork:
+        // both contain forever loops and never join, so nesting them in one
+        // sequential begin/end would starve the mma-side return-collect fork
+        // (qppu2ppu_umma_uop_done / *_rd_done would never be driven, which
+        // overflows uop_issue_ctrl's sfb_clear_info_fifo).
+        if (!idle_reset_only && m_config.ppusctrl_drv_en) begin : g_grpsch_drv
+            fork
+                transprefetch();
+                forever begin
+                    @(vif.drv_ck);
+                    group_allocator();
+                    instruction_prepare();
+                    barrier_pending_release();
+                    bar_ctrl_drive();
+                end
+                qppu_tr_read();
+                instruction_issue(); //arb the minimum pc's instrucion
+                instruction_delay(pscvMEM);
+                instruction_delay(pscvFCU);
+                instruction_delay(pscvFP64);
+                instruction_delay(pscvBarCtrl);
+                instruction_delay(pscvSchTembar);
+                instruction_delay(pscvDTF);
+                instruction_delay(pscvBWGBAR);
+                instruction_delay(pscvMOVS2G);
+                instruction_delay(pscvGRCNT);
+                instruction_delay(pscvMBALLOC);
+                instruction_delay(pscvNoCB);
+                barrier_clear();
+            join
+        end : g_grpsch_drv
+
+        if (!idle_reset_only && m_config.ppumma_drv_en) begin : g_ppumma_drv
+            // grpsch vif is null for PPU1 agents in dut_dppu_2ppu mode
+            // (no share_control instance): wait on the mma-side reset.
+            if (vif != null)
+                wait(vif.reset_);
+            else
+                wait(qppu2mma_vif.reset_);
+            fork
+                return_collect_done(pscvUop);
+                return_collect_done(pscvSfa);
+                return_collect_done(pscvSfb);
+                return_collect_done(pscvA );
+                return_collect_done(pscvB );
+                return_collect_done(pscvMeta);
+                return_collect_done(pscvMbShift);
+                return_collect_done(pscvLdlstmb);
+                return_collect_done(pscvLdlstmbChekDep, 0);
+                return_collect_done(pscvLdlstmbChekDep, 1);
+                qppu_mma_return_taken(pscvSfa);
+                qppu_mma_return_taken(pscvSfb);
+                qppu_mma_return_taken(pscvA);
+                qppu_mma_return_taken(pscvB);
+                qppu_mma_return_taken(pscvMeta);
+                qppu_mma_return_taken(pscvMbShift);
+                qppu_mma_return_taken(pscvLdlstmbChekDep, 0);
+                qppu_mma_return_taken(pscvLdlstmbChekDep, 1);
+            join
+        end : g_ppumma_drv
+    join
+endtask : main_phase
+
+task pscQppuCtrlDriver::do_reset();
+if(m_config.ppusctrl_drv_en && vif != null)begin
+    vif.grpsch2cbctrl_instr_valid <= 0;
+    vif.grpsch2cbctrl_instr_pkt <= 0;
+    vif.grpsch2cbctrl_rd_slot_en <= 0;
+    vif.grpsch2cbctrl_rd_slot_pkt <= 0;
+    vif.grpsch2cbctrl_setmaxtemp_valid <= 0;
+    vif.grpsch2cbctrl_setmaxtemp_pkt <= 0;
+    vif.grpsch2barrier_update_valid <= 0;
+    vif.grpsch2barrier_update_pkt <= 0;
+    vif.grpcore2cbctrl_issue_rd_valid <= 1'b0;
+    vif.grpcore2cbctrl_issue_rd_data  <= '0;
+end
+if(m_config.ppumma_drv_en)begin
+    qppu2mma_vif.qppu2ppu_umma_wg_cnt <= 0;
+    qppu2mma_vif.qppu2ppu_umma_uop_done <= 0;
+    qppu2mma_vif.qppu2ppu_umma_uop_is_last <= 0;
+    qppu2mma_vif.qppu2ppu_mbshift_wg_cnt <= 0;
+    qppu2mma_vif.qppu2ppu_mbshift_done <= 0;
+    qppu2mma_vif.qppu2ppu_mbshift_group_id <= 0;
+    qppu2mma_vif.qppu2ppu_ldlstmb_wg_cnt <= 0;
+    qppu2mma_vif.qppu2ppu_ldlstmb_done <= 0;
+    qppu2mma_vif.qppu2ppu_ldlstmb_group_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done_set_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done_entry_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_sfa_rd_done_entry_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_sfa_rd_done <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_meta_rd_done_entry_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_meta_rd_done <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_a_rd_done_entry_id <= 0;
+    qppu2mma_vif.qppu2ppu_req_umma_a_rd_done <= 0;
+    qppu2mma_vif.ppu2qppu_req_umma_sfb_taken <= 0;
+    qppu2mma_vif.ppu2qppu_req_umma_sfa_taken <= 0;
+    qppu2mma_vif.ppu2qppu_req_umma_meta_taken <= 0;
+    qppu2mma_vif.ppu2qppu_req_umma_mbshift_taken <= 0;
+    qppu2mma_vif.ppu2qppu_req_umma_a_taken <= 0;
+    qppu2mma_vif.ppu2qppu_two_wg_ldlstmb_chkdep_instr_taken <= 0;
+    qppu2mma_vif.ppu2qppu_one_wg_ldlstmb_chkdep_instr_taken <= 0;
+end
+    foreach (grpcore_issue_rd_data_dly[i]) begin
+        grpcore_issue_rd_valid_dly[i] = 1'b0;
+        grpcore_issue_rd_data_dly[i] = '0;
+    end
+
+    // reset watch: grpsch vif is null for the mma-side-only agents
+    // (PPU1 / idle-DUT _2 set), watch the mma-side reset instead so the
+    // all-zero drives above are re-applied on every reset.
+    forever begin
+        if (vif != null)
+            @(negedge vif.reset_);
+        else
+            @(negedge qppu2mma_vif.reset_);
+if(m_config.ppusctrl_drv_en && vif != null)begin
+        vif.grpsch2cbctrl_instr_valid <= 0;
+        vif.grpsch2cbctrl_instr_pkt <= 0;
+        vif.grpsch2cbctrl_rd_slot_en <= 0;
+        vif.grpsch2cbctrl_rd_slot_pkt <= 0;
+        vif.grpsch2cbctrl_setmaxtemp_valid <= 0;
+        vif.grpsch2cbctrl_setmaxtemp_pkt <= 0;
+        vif.grpsch2barrier_update_valid <= 0;
+        vif.grpsch2barrier_update_pkt <= 0;
+        vif.grpcore2cbctrl_issue_rd_valid <= 1'b0;
+        vif.grpcore2cbctrl_issue_rd_data  <= '0;
+end
+if(m_config.ppumma_drv_en)begin
+        qppu2mma_vif.qppu2ppu_umma_wg_cnt <= 0;
+        qppu2mma_vif.qppu2ppu_umma_uop_done <= 0;
+        qppu2mma_vif.qppu2ppu_umma_uop_is_last <= 0;
+        qppu2mma_vif.qppu2ppu_mbshift_wg_cnt <= 0;
+        qppu2mma_vif.qppu2ppu_mbshift_done <= 0;
+        qppu2mma_vif.qppu2ppu_mbshift_group_id <= 0;
+        qppu2mma_vif.qppu2ppu_ldlstmb_wg_cnt <= 0;
+        qppu2mma_vif.qppu2ppu_ldlstmb_done <= 0;
+        qppu2mma_vif.qppu2ppu_ldlstmb_group_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done_set_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done_entry_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_sfb_rd_done <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_sfa_rd_done_entry_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_sfa_rd_done <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_meta_rd_done_entry_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_meta_rd_done <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_a_rd_done_entry_id <= 0;
+        qppu2mma_vif.qppu2ppu_req_umma_a_rd_done <= 0;
+        qppu2mma_vif.ppu2qppu_req_umma_sfb_taken <= 0;
+        qppu2mma_vif.ppu2qppu_req_umma_sfa_taken <= 0;
+        qppu2mma_vif.ppu2qppu_req_umma_meta_taken <= 0;
+        qppu2mma_vif.ppu2qppu_req_umma_mbshift_taken <= 0;
+        qppu2mma_vif.ppu2qppu_req_umma_a_taken <= 0;
+        qppu2mma_vif.ppu2qppu_two_wg_ldlstmb_chkdep_instr_taken <= 0;
+        qppu2mma_vif.ppu2qppu_one_wg_ldlstmb_chkdep_instr_taken <= 0;
+        foreach (grpcore_issue_rd_data_dly[i]) begin
+            grpcore_issue_rd_valid_dly[i] = 1'b0;
+            grpcore_issue_rd_data_dly[i] = '0;
+        end
+end
+    end
+endtask : do_reset
+
+task pscQppuCtrlDriver::transprefetch();
+    forever begin
+        pscQppuCtrlTran req_t;
+        seq_item_port.get_next_item(req);
+        req_t = new("req_t");
+        assert (req != null) else `uvm_fatal(get_full_name(), "Error: get null req!");
+        $cast(req_t, req.clone());
+        instr_scheduler.transprefetch(req_t);
+        `uvm_info(get_type_name(), $sformatf("[QPPU_CTRL] Transprefetch group_number: %d, pc: %d , info \n  %s",req_t.instr_info.group_number, req_t.instr_info.pcplus1 , req_t.sprint()), UVM_LOW)
+        if (req_t.instr_type == pscvSchTembar) begin
+            psc_singleton.store_tembar_pc(QPPU_IDX, req_t.instr_info.pcplus1);
+        end
+        psc_singleton.store_instr_info_by_pc(req_t.instr_info.pcplus1, req_t.opcode, req_t.instr_info.instr_word);
+        seq_item_port.item_done();
+    end
+endtask : transprefetch
+
+task pscQppuCtrlDriver::instruction_prepare(); //Issue the group/barrier allocated done instructions t
+    bit grant;
+    psctSgId grant_sgid;
+    pscQppuCtrlTran grant_data;
+    psctSgVec group_pass_vec ;
+        // @(vif.default_ck)
+    group_pass_vec = 16'hffff;
+    while(group_pass_vec > 0)begin //send all the instruction that pass group allocation done to instruction queue, each while will traverse all sg 1 instruciton
+        group_pass_vec = instr_scheduler.group_reschk();
+        //`uvm_info(get_type_name(), $sformatf("[PSC QPPU CTRL DRIVER] Drv:group pass vec %b",group_pass_vec), UVM_LOW)
+        for(int ii = 0; ii <=15 ; ii ++)begin
+            if(group_pass_vec[ii])begin
+                grant_data = instr_scheduler.instruction_queue_pop(ii);
+                `uvm_info(get_type_name(), $sformatf("[PSC QPPU CTRL DRIVER] Drv:group_number :%d check pass instr_info:%s",ii,grant_data.sprint()),UVM_LOW)
+                instr_scheduler.issue_delay_q_push(grant_data); // push the data into per instr_type _queue
+            end
+        end
+    end
+endtask : instruction_prepare
+
+task pscQppuCtrlDriver::barrier_pending_release();
+    if(vif.drv_ck.barrier2grpsch_reduce_valid)begin
+        barrier2grpsch_reduce_t rls_info;
+        rls_info = vif.drv_ck.barrier2grpsch_reduce_pkt;
+        if (rls_info.clear_pending) begin
+            instr_scheduler.barrier_deallocate(rls_info.id);
+            if (QPPU_IDX == 0) begin
+                psc_singleton.notify_barrier_clear_pending(rls_info.id);
+            end
+        end
+    end
+endtask
+
+task pscQppuCtrlDriver::credit_decrease(pscQppuCtrlTran top_req);
+    if (top_req.opcode == OPCODE_EXIT) begin
+        if (top_req.instr_info.slow_fcu_flag)
+            instr_scheduler.credit[pscvFCU]--;
+        else
+            instr_scheduler.credit[pscvBWGBAR]--;
+        if (top_req.instr_info.wait_fence_flag)
+            instr_scheduler.credit[pscvMEM]--;
+    end
+    else if(top_req.instr_info.only_ebb_flag == 1'b1)begin
+        // Consume exactly one FCU credit, regardless of the original type.
+        instr_scheduler.credit[pscvFCU]--;
+    end
+    else if(top_req.opcode == OPCODE_BARRIER)begin
+        if(top_req.instr_info.slow_fcu_flag)
+            instr_scheduler.credit[pscvFCU] -= 1;
+        if(top_req.instr_info.wait_fence_flag)
+            instr_scheduler.credit[pscvMEM] -= 1;
+    end
+    else if(top_req.ctrl_bundle.ebb)begin
+        instr_scheduler.credit[pscvFCU] --;
+        if (!(top_req.instr_type inside {pscvNoCB, pscvBWGBAR, pscvMOVS2G, pscvSchTembar}))
+            instr_scheduler.credit[top_req.instr_type] --;
+    end
+    else begin
+        instr_scheduler.credit[top_req.instr_type]-- ;
+    end
+endtask
+
+task pscQppuCtrlDriver::instruction_issue(); //Posedge clk ,monitor creidt interface and drives transactions
+    wait(vif.reset_);
+    `uvm_info(get_type_name(), $sformatf("[PERF_DBG] QPPU_IDX=%0d perf_instr_info_mode=%0d", QPPU_IDX, m_config.perf_instr_info_mode), UVM_LOW)
+    forever begin
+        int grant_instr_type;
+        int grant_queue_idx;
+        pscQppuCtrlTran req;
+        bit client_taken[psceInstrType];
+        bit req_uses_gr;
+        bit req_uses_two_gr;
+        bit gr_slot_available;
+        pscsCtrl2GrpSchCreditReturn credit_return;
+        @(vif.drv_ck);
+        credit_return = vif.drv_ck.cbctrl2grpsch_credit_return_pkt;
+        if (vif.drv_ck.barrier2grpsch_dep_cnt_dec_valid) begin
+            instr_scheduler.bar_depcnt_dec(m_config.qppu_id, vif.drv_ck.barrier2grpsch_dep_cnt_dec_pkt);
+        end
+        if(credit_return.fp64)begin
+            instr_scheduler.credit[pscvFP64] ++;
+        end
+        if(credit_return.ldst)
+            instr_scheduler.credit[pscvMEM] ++;
+        if(credit_return.fcu)
+            instr_scheduler.credit[pscvFCU] ++;
+        if(credit_return.dtf)
+            instr_scheduler.credit[pscvDTF] ++;
+        if(credit_return.movs2g)
+            instr_scheduler.credit[pscvMOVS2G] ++;
+        if(credit_return.bwgbar)
+            instr_scheduler.credit[pscvBWGBAR] ++;
+        if(credit_return.mballoc)
+            instr_scheduler.credit[pscvMBALLOC] ++;
+        if(vif.drv_ck.cbctrl2grpsch_setmaxtemp_credit_return)
+            instr_scheduler.credit[pscvGRCNT] ++;
+        vif.drv_ck.grpsch2cbctrl_instr_valid <= 0;
+        vif.drv_ck.grpsch2cbctrl_setmaxtemp_valid <= 0;
+        vif.drv_ck.grpcore2cbctrl_issue_rd_valid <= grpcore_issue_rd_valid_dly[0];
+        if (grpcore_issue_rd_valid_dly[0]) begin
+            vif.drv_ck.grpcore2cbctrl_issue_rd_data <= grpcore_issue_rd_data_dly[0];
+        end
+        else begin
+            vif.drv_ck.grpcore2cbctrl_issue_rd_data <= '0;
+        end
+
+        for (int i = 0; i < 3; i++) begin
+            grpcore_issue_rd_valid_dly[i] = grpcore_issue_rd_valid_dly[i+1];
+            grpcore_issue_rd_data_dly[i]  = grpcore_issue_rd_data_dly[i+1];
+        end
+        grpcore_issue_rd_valid_dly[3] = 1'b0;
+        grpcore_issue_rd_data_dly[3]  = '0;
+        grant_instr_type = instr_scheduler.ready_instruction_arbitration(grant_queue_idx);
+        if(grant_instr_type >=0)begin
+            grant_instr_type = psceInstrType'(grant_instr_type);
+            req = instr_scheduler.issue_ready_q[grant_instr_type][grant_queue_idx];
+            req_uses_two_gr = (req.opcode == OPCODE_DTF) && (req.src0_type == GR) && (req.src1_type == GR) && (req.src0 != req.src1);
+            req_uses_gr = (req.opcode != OPCODE_G_TEMBAR) && req.instr_info.gr_read_flag;
+            gr_slot_available = !req_uses_gr || (!grpcore_issue_rd_valid_dly[2] && (!req_uses_two_gr || !grpcore_issue_rd_valid_dly[3]));
+            if (gr_slot_available) begin
+                instr_scheduler.issue_ready_q[grant_instr_type].delete(grant_queue_idx);
+                if (req.opcode == OPCODE_G_TEMBAR) begin
+                    psc_singleton.store_opcode_by_pc(req.opcode, req.instr_info.pcplus1);
+                    psc_singleton.get_tembar_req(req.ppu_mma2cbctrl_tembar_req_pkt, req.instr_info.pcplus1);
+                end
+                else if(((req.opcode == OPCODE_BARRIER) && (req.instr_info.wait_fence_flag | req.instr_info.slow_fcu_flag)) | (req.opcode != OPCODE_BARRIER))begin
+                    // Share the transaction's bench-only snapshot with the monitor.
+                    // Key by QPPU + PC so queued instructions cannot overwrite it.
+                    uvm_config_db#(bit)::set(null, "",
+                        $sformatf("ppusctrl_wg_barrier_initial_done_qppu%0d_pc%0d",
+                            QPPU_IDX, req.instr_info.pcplus1),
+                        req.wg_barrier_initial_done);
+                    vif.drv_ck.grpsch2cbctrl_instr_valid <= 1'b1;
+                    vif.drv_ck.grpsch2cbctrl_instr_pkt <= req.instr_info;
+                    if(req.opcode == OPCODE_G_RCNT)begin
+                        vif.drv_ck.grpsch2cbctrl_setmaxtemp_valid <= 1'b1;
+                        vif.drv_ck.grpsch2cbctrl_setmaxtemp_pkt <= req.setmaxtemp_pkt;
+                    end
+                    credit_decrease(req);
+                    if (req_uses_gr) begin
+                        if (req_uses_two_gr) begin
+                            grpcore_issue_rd_valid_dly[2] = 1'b1;
+                            grpcore_issue_rd_data_dly[2]  = {32'b0, req.gr_data[31:0]};
+                            grpcore_issue_rd_valid_dly[3] = 1'b1;
+                            grpcore_issue_rd_data_dly[3]  = {32'b0, req.gr_data[31:0]};
+                        end
+                        else begin
+                            grpcore_issue_rd_valid_dly[2] = 1'b1;
+                            grpcore_issue_rd_data_dly[2]  = req.gr_data;
+                        end
+                    end
+                    if(req.last_instr_of_sg)begin
+                        if(instr_scheduler.group_status[req.instr_info.group_number].sg_alloc_status != waitGroupTermi)
+                            `uvm_error(get_type_name(), $sformatf("[QPPU CTRL] Qppu Drv:Terminate sg %d, but sg_alloc_status is %s",req.instr_info.group_number,
+                            instr_scheduler.group_status[req.instr_info.group_number].sg_alloc_status))
+                        else begin
+                            instr_scheduler.group_status[req.instr_info.group_number].sg_alloc_status = needGacAlloc;
+                            `uvm_info(get_type_name(), $sformatf("[QPPU CTRL] Qppu Drv: Terminate sg %d, but sg_alloc_status is %s",req.instr_info.group_number,
+                            instr_scheduler.group_status[req.instr_info.group_number].sg_alloc_status), UVM_LOW)
+                        end
+                    end
+                    `uvm_info(get_type_name(), $sformatf("[QPPU CTRL] Drive one instr: Qppu_id %d, req = %s",m_config.qppu_id,  req.sprint()),UVM_LOW)
+                end
+                // Only EXITs from initialized WGs notify Barrier.
+                if ((req.opcode == OPCODE_BARRIER) ||
+                    ((req.opcode == OPCODE_EXIT) && req.wg_barrier_initial_done)) begin
+                    instr_scheduler.barrier_q.push_back(req);
+                    if ((req.opcode == OPCODE_BARRIER) && (req.grpsch2barrier_pkt.dep_id != 3'd7)) begin
+                        instr_scheduler.bar_depcnt_reserve(req.grpsch2barrier_pkt.id);
+                    end
+                    `uvm_info(get_type_name(), $sformatf("[QPPU CTRL] push barrier/exit update into barrier_q, req = %s", req.sprint()),UVM_LOW)
+                end
+                else if (req.opcode == OPCODE_EXIT) begin
+                    `uvm_info(get_type_name(), $sformatf(
+                        "[QPPU CTRL] Skip EXIT barrier update: qppu_id=%0d wg=%0d sg=%0d pc=%0d wg_barrier_initial_done=%0b",
+                        m_config.qppu_id, req.instr_info.work_group_number,
+                        req.instr_info.group_number, req.instr_info.pcplus1,
+                        req.wg_barrier_initial_done), UVM_LOW)
+                end
+                instr_scheduler.sg_issue_complete(req);
+            end
+        end
+    end
+endtask
+
+task pscQppuCtrlDriver::credit_mon(psceInstrType instr_type, ref bit client_taken);
+    // bit valid;
+    // case(instr_type)
+    //     pscvMEM:valid = vif.mon_ck.cbctrl2grpsch_ldst_credit_return;
+    //     pscvFP64:valid = vif.mon_ck.cbctrl2grpsch_fp64_credit_return;
+    //     pscvFCU:valid = vif.mon_ck.cbctrl2grpsch_fcu_credit_return;
+    // endcase
+    // client_taken = 1;
+endtask
+
+task pscQppuCtrlDriver::instruction_delay(psceInstrType instr_type);
+    forever begin
+        @(vif.clk);
+        if(instr_scheduler.issue_delay_q[instr_type].size() > 0)begin
+            pscQppuCtrlTran req;
+            req = instr_scheduler.issue_delay_q[instr_type].pop_front();
+            // A group is a back-to-back burst: mma_group_size instructions
+            // paced only by instr_gap_cycle, then mma_group_gap_cycle cycles
+            // of silence before the next group starts.
+            if (m_config.mma_group_size > 0 &&
+                m_config.mma_group_gap_cycle > 0) begin
+                if ((mma_group_instr_cnt > 0) &&
+                    (mma_group_instr_cnt % m_config.mma_group_size == 0)) begin
+                    `uvm_info(get_type_name(),
+                        $sformatf("group boundary after %0d instructions: waiting %0d cycles",
+                                  mma_group_instr_cnt, m_config.mma_group_gap_cycle), UVM_LOW)
+                    pipeline_sim(int'($time), m_config.mma_group_gap_cycle, req.trans_time, 0);
+                end
+                else
+                    pipeline_sim(int'($time), m_config.instr_gap_cycle, req.trans_time, 0);
+                mma_group_instr_cnt++;
+            end
+            else
+                pipeline_sim(int'($time), m_config.instr_gap_cycle, req.trans_time, 0);
+            instr_scheduler.issue_ready_q[instr_type].push_back(req);
+            `uvm_info(get_type_name(), $sformatf("[QPPU CTRL] Push instr to issue_ready_q: req = %s", req.sprint()), UVM_LOW)
+        end
+    end
+endtask
+
+task pscQppuCtrlDriver::bar_ctrl_drive();
+    pscQppuCtrlTran req;
+    grpsch2barrier_update_t update_pkt;
+    int grant_idx;
+    pscQppuCtrlBarrierGate send_gate;
+    bit have_send_gate;
+    vif.drv_ck.grpsch2barrier_update_valid <= 1'b0;
+    vif.drv_ck.grpsch2barrier_update_pkt <= '0;
+    grant_idx = -1;
+    if ((vif.reset_ === 1'b1) && (instr_scheduler.barrier_q.size() > 0)) begin
+        // Look up the current run's shared object; do not cache a previous
+        // virtual sequence's handle across runs. A missing gate stays closed.
+        have_send_gate = uvm_config_db#(pscQppuCtrlBarrierGate)::get(
+            null, "", "ppusctrl_barrier_send_gate", send_gate);
+        if (!have_send_gate || (send_gate == null)) begin
+            if (!barrier_send_gate_error_reported) begin
+                `uvm_error("PSC_BARRIER_SEND_GATE_MISSING",
+                    "Barrier send gate is missing; install the matching psc_seq_lib.sv")
+                barrier_send_gate_error_reported = 1;
+            end
+        end
+        else begin
+            barrier_send_gate_error_reported = 0;
+        end
+        for(int i = 0; i < instr_scheduler.barrier_q.size(); i++)begin
+            req = instr_scheduler.barrier_q[i];
+            if (!have_send_gate || (send_gate == null))
+                continue;
+            // This check must precede both EXIT selection and the lifetime
+            // grant. A blocked request keeps its queue entry, order and credit.
+            if (!send_gate.can_send(req.instr_info.work_group_number))
+                continue;
+            // BARRIER and EXIT share the Barrier update FIFO credit.
+            if (instr_scheduler.credit[pscvBarCtrl] <= 0)
+                continue;
+            if(req.opcode == OPCODE_EXIT)begin
+                grant_idx = i;
+                break;
+            end
+            else if(psc_singleton.try_grant_barrier_drive(
+                        m_config.qppu_id,
+                        req.grpsch2barrier_pkt.id,
+                        req.barrier_order_seq,
+                        req.barrier_lifetime
+                    ))begin
+                grant_idx = i;
+                break;
+            end
+        end
+        if(grant_idx >= 0)begin
+            req = instr_scheduler.barrier_q[grant_idx];
+            instr_scheduler.barrier_q.delete(grant_idx);
+            update_pkt = '0;
+            if(req.opcode == OPCODE_BARRIER) begin
+                update_pkt = req.grpsch2barrier_pkt;
+                if (update_pkt.dep_id != 3'd7) begin
+                    instr_scheduler.per_qppu_bar_depcnt_q[m_config.qppu_id].push_back(update_pkt);
+                end
+            end
+            else if(req.opcode == OPCODE_EXIT) begin
+                update_pkt.group_number = req.instr_info.group_number;
+                update_pkt.work_group_number = req.instr_info.work_group_number;
+                update_pkt.mode = exit;
+                update_pkt.dep_id = 3'd7;
+            end
+            vif.drv_ck.grpsch2barrier_update_valid <= 1'b1;
+            vif.drv_ck.grpsch2barrier_update_pkt <= update_pkt;
+            // Every update driven into the shared FIFO consumes one credit.
+            instr_scheduler.credit[pscvBarCtrl]--;
+            `uvm_info(get_type_name(), $sformatf(
+                {"[QPPU CTRL] Drive barrier/exit update: ",
+                "qppu_id=%0d opcode=%s id=%0d",
+                "lifetime=%0d order_seq=%0d queue_idx=%0d bar_credit=%0d"},
+                m_config.qppu_id,
+                req.opcode,
+                update_pkt.id,
+                req.barrier_lifetime,
+                req.barrier_order_seq,
+                grant_idx,
+                instr_scheduler.credit[pscvBarCtrl]
+            ), UVM_LOW)
+        end
+    end
+    if(vif.drv_ck.barrier2grpsch_update_credit_return)
+        instr_scheduler.credit[pscvBarCtrl]++;
+endtask
+
+task pscQppuCtrlDriver::group_allocator();
+    //per cycle initial
+    int wait_alloc_sg = -1;
+    int wait_barrier_sg = -1;
+    int alloc_done_sg_id = -1;
+    pscQppuCtrlTran req;
+    wait_alloc_sg = instr_scheduler.arbitration_alloc_sg(); // Select the instrId with smallest instrId
+    if(wait_alloc_sg >=  0)begin //allocate new shader group
+        req = instr_scheduler.per_sg_instr_q[wait_alloc_sg][0];
+        psc_singleton.gac_allocation_trigger(m_config.qppu_id, req.instr_info.group_number, req.instr_info.work_group_number);
+    end
+    alloc_done_sg_id = psc_singleton.gac_allocate_done_pop(m_config.qppu_id); //allocate done one SG
+    if(alloc_done_sg_id >= 0)begin
+        if(instr_scheduler.group_status[alloc_done_sg_id].sg_alloc_status == waitGacAlloc)
+            instr_scheduler.group_status[alloc_done_sg_id].sg_alloc_status = sgAllocDone;
+        else
+            `uvm_error(get_type_name(), $sformatf("The qppuId %d, sgId %d , has do not need gac alloc, status is %s", m_config.qppu_id, alloc_done_sg_id, instr_scheduler.group_status[alloc_done_sg_id].sg_alloc_status))
+        //After alloc done, need check barrier, if barrier, raise the wating barrier flag
+        // if(instr_scheduler.per_sg_instr_q[alloc_done_sg_id][0].opcode == OPCODE_BARRIER)begin // if barrier,check the barrier inflight status
+        //     pscQppuCtrlTran req;
+        //     req = instr_scheduler.per_sg_instr_q[alloc_done_sg_id][0];
+        //     instr_scheduler.group_status[alloc_done_sg_id].barr_alloc_status = needBarrClear;
+        //     `uvm_info(get_type_name(), $sformatf("[QPPU DRV] beDrv:This req start barrier pending: %s", req.sprint()), UVM_LOW)
+        // end
+        // else
+        //     instr_scheduler.group_status[alloc_done_sg_id].barr_alloc_status = barrClearDone;
+    end
+endtask
+
+task pscQppuCtrlDriver::pipeline_sim(int pop_time, int pop_gap, int trans_time, int trans_delay);
+    while(1) begin
+        if(((int'($time) - pop_time) >= pop_gap * 200) && ((int'($time) - trans_time) >= trans_delay * 200))begin
+            break;
+        end
+        else if (vif != null)
+            @vif.drv_ck;
+        else
+            // grpsch vif is null for PPU1 agents in dut_dppu_2ppu mode
+            // (no share_control instance): clock on the mma-side vif.
+            @qppu2mma_vif.drv_ck;
+    end
+endtask
+
+task pscQppuCtrlDriver::barrier_clear();
+    forever begin
+        @vif.mon_ck;
+        if(vif.mon_ck.barrier2ppusch_update_valid)begin
+            int dealloc_group;
+            dealloc_group = vif.mon_ck.barrier2ppusch_update_group_number;
+            foreach(psc_singleton.name_barrier[nb_id])begin
+                if(psc_singleton.name_barrier[nb_id].group_number == dealloc_group)
+                    psc_singleton.name_barrier[nb_id].underuse = 0;
+            end
+        end
+    end
+endtask
+
+task pscQppuCtrlDriver::qppu_tr_read();
+    psctReadSlotVec tr_slot[psceTrBank];
+    int counter;
+    bit rd_slot_tr_a, rd_slot_tr_b;
+    forever begin
+            @(vif.drv_ck);
+        if(vif.drv_ck.cbctrl2grpsch_preemption_pkt.tr_a)begin
+            tr_slot[pscvTrA][`beEmptyTrSlot] = 1;
+        end
+        if(vif.drv_ck.cbctrl2grpsch_preemption_pkt.tr_b)begin
+            tr_slot[pscvTrB][`beEmptyTrSlot] = 1;
+        end
+        if (m_config.perf_instr_info_mode) begin
+            rd_slot_tr_a = 1'b0;
+            rd_slot_tr_b = 1'b0;
+        end
+        else begin
+            rd_slot_tr_a = (counter == 0) || (tr_slot[pscvTrA][0] == 1);
+            rd_slot_tr_b = (counter == 0) || (tr_slot[pscvTrB][0] == 1);
+        end
+        vif.drv_ck.grpsch2cbctrl_rd_slot_pkt.tr_a <= rd_slot_tr_a;
+        vif.drv_ck.grpsch2cbctrl_rd_slot_pkt.tr_b <= rd_slot_tr_b;
+        vif.drv_ck.grpsch2cbctrl_rd_slot_en <= rd_slot_tr_a || rd_slot_tr_b;
+        if(counter == 0)begin
+            if(m_config.tr_read_gap_cycle != -1)begin
+                counter = m_config.tr_read_gap_cycle;
+            end
+            else
+                counter = $urandom_range(0,5);
+        end
+        else
+            counter --;
+        tr_slot[pscvTrA]  = tr_slot[pscvTrA] >> 1;
+        tr_slot[pscvTrB]  = tr_slot[pscvTrB] >> 1;
+    end
+endtask
+
+task pscQppuCtrlDriver::return_collect_done(psceQppuMmaTransType t, bit wg_cnt = 0);
+    forever begin
+        pscQppuMmaTran req;
+        pscsMmaInsDone data;
+        @(qppu2mma_vif.drv_ck);
+        if(t == pscvLdlstmbChekDep)begin
+            wait(ppu2qppumma_ldlstmb_mbshift_req[t][wg_cnt].size() > 0);
+            req = ppu2qppumma_ldlstmb_mbshift_req[t][wg_cnt].pop_front();
+            `uvm_info(get_type_name(), $sformatf("Return done signal %s", req.sprint),UVM_LOW)
+            ppu2qppumma_ldlstmb_mbshift_taken_cnter[t][wg_cnt].push_back(int'($time));
+        end
+        else if(t != pscvLdlstmb)begin
+            // Single FIFO per type (wg_cnt keyed inside each entry): one
+            // loop serializes both wg_cnt classes so a wg_cnt=0 reset/clear
+            // can no longer overwrite a pending wg_cnt=1 drive (and vice
+            // versa) issued to the same interface signal in one timestep.
+            return_collect_signal(t, 0, 0, wg_cnt);
+            wait(ppu2qppumma_req[t].size() > 0);
+            if(t inside {pscvA, pscvB, pscvMeta, pscvSfa, pscvSfb, pscvMbShift})begin
+                ppu2qppumma_taken_cnter[t].push_back(int'($time));
+            end
+            req = ppu2qppumma_req[t].pop_front();
+            `uvm_info(get_type_name(), $sformatf("Return done signal %s", req.sprint),UVM_LOW)
+            if(t == pscvUop)begin
+                if(req.is_dummy)begin
+                    continue;
+                end
+            end
+            else if(t == pscvMbShift)begin
+                // MBSHIFT done delay: config mbshift_rd_done_latency = -1 ->
+                // per-event urandom (random case); other value -> that fixed
+                // delay. Default config value is -1. The per-QPPU override
+                // qppu_mbshift_rd_done_latency (-1 = off) pins this QPPU's
+                // done return for the slow-QPPU waiting-fifo tests.
+                // mma_done_stagger_delay also throttles this return so the
+                // per-class one_wg_class_N_mbshift_done_cnt_Q counters can
+                // accumulate: the class drain needs all four QPPU counters
+                // non-zero, so holding QPPU1/2/3 and returning QPPU0 last lets
+                // a counter climb past 8.
+                pipeline_sim(int'($time), 0, req.cap_time,
+                             (m_config.qppu_mbshift_rd_done_latency != -1)
+                               ? m_config.qppu_mbshift_rd_done_latency
+                               : path_done_latency(m_config.mbshift_rd_done_latency,
+                                                   0, rand_return_mode ? 8 : 0)
+                             + mma_done_stagger_cycles());
+            end
+            else if(t inside {pscvSfa, pscvSfb, pscvA, pscvB, pscvMeta})begin
+                int latency_time;
+                if ((t == pscvA) && !m_config.perf_umma_on &&
+                    (m_config.mb_a_rd_done_latency != -1))begin
+                    // config mb_a_rd_done_latency: fixed override for the
+                    // A-from-MB rd_done return path (this driver serves the
+                    // MB-side A read; the LS side is the l1lstx driver).
+                    latency_time = m_config.mb_a_rd_done_latency;
+                end
+                else if(m_config.perf_umma_on)begin
+                    case(t)
+                        pscvSfa: latency_time = `UMMA_SFA_SFB_LATENCY -1;
+                        pscvSfb: latency_time = `UMMA_SFA_SFB_LATENCY -1;
+                        pscvA:   latency_time = `UMMA_A_RD_MB_LATENCY -1;
+                        pscvB:   latency_time = `UMMA_B_RD_LATENCY  -1;
+                        pscvMeta: latency_time = (req.data_type) ? `UMMA_META_1_RD_LATENCY:`UMMA_META_0_RD_LATENCY;
+                    endcase
+                end
+                else begin
+                    // Split per-path config (default -1 -> randomize):
+                    // sfa/sfb/meta/b each carry their own knob; a fixed
+                    // value on one path does not affect the others. -1 in
+                    // random tests -> per-event urandom over a jitter window
+                    // above that path's base latency; -1 in directed tests
+                    // -> historical fixed-1 behavior of qppu_rd_done_latency.
+                    int jitter = rand_return_mode ? 8 : 0;
+                    case(t)
+                        pscvSfa: latency_time = (m_config.sfa_rd_done_latency != -1) ? m_config.sfa_rd_done_latency
+                                                     : rand_return_delay(`UMMA_SFA_SFB_LATENCY-1, `UMMA_SFA_SFB_LATENCY-1 + jitter);
+                        pscvSfb: latency_time = (m_config.sfb_rd_done_latency != -1) ? m_config.sfb_rd_done_latency
+                                                     : rand_return_delay(`UMMA_SFA_SFB_LATENCY-1, `UMMA_SFA_SFB_LATENCY-1 + jitter);
+                        pscvA:   latency_time = rand_return_delay(`UMMA_A_RD_MB_LATENCY-1, `UMMA_A_RD_MB_LATENCY-1 + jitter);
+                        pscvB:   latency_time = (m_config.b_rd_done_latency != -1) ? m_config.b_rd_done_latency
+                                                     : rand_return_delay(`UMMA_B_RD_LATENCY-1, `UMMA_B_RD_LATENCY-1 + jitter);
+                        pscvMeta: latency_time = (m_config.meta_rd_done_latency != -1) ? m_config.meta_rd_done_latency
+                                                     : ((req.data_type) ? rand_return_delay(`UMMA_META_1_RD_LATENCY, `UMMA_META_1_RD_LATENCY + jitter)
+                                                                        : rand_return_delay(`UMMA_META_0_RD_LATENCY, `UMMA_META_0_RD_LATENCY + jitter));
+                    endcase
+                end
+                // Directed stagger: hold QPPU1/2/3 rd_done and let QPPU0
+                // return last, so the *_done_cnt counters retire in a known
+                // order instead of all at once.
+                pipeline_sim(int'($time), 0, req.cap_time,
+                             latency_time + mma_done_stagger_cycles());
+            end
+            case(t)
+                pscvUop:begin
+                    pscsUmmaUopDone data;
+                    int quota;
+                    data.wg_cnt = req.wg_cnt;
+
+                    data.is_last = req.is_last;
+                    return_collect_signal(t, 1, maxDataWidth'(data), req.wg_cnt);
+
+                end
+                pscvSfa, pscvSfb, pscvA, pscvB, pscvMeta:begin
+                    pscsMmaRsrcQppuDone data;
+                    int quota;
+                    data.entry_id = req.entry_id;
+                    data.set_id = req.set_id;
+                    return_collect_signal(t, 1, maxDataWidth'(data), req.wg_cnt);
+                end
+                pscvMbShift:begin
+                    pscsMmaInsDone data;
+                    data.wg_cnt = req.wg_cnt;
+                    data.group_id = req.group_id;
+                    return_collect_signal(t, 1, maxDataWidth'(data), req.wg_cnt);
+                end
+                default:
+                if(!(t inside{ pscvLdlstmb, pscvLdlstmbChekDep}))
+                    `uvm_error(get_type_name(), $sformatf("QppuMmaTransType %s Not exist", t))
+            endcase
+        end
+        // LDLSTMB done: single per-QPPU FIFO (wg_cnt keyed inside each
+        // pscsMmaInsDone entry), one return loop per QPPU. The split
+        // per-wg_cnt loops each cleared qppu2ppu_ldlstmb_done at their loop
+        // top, so a wg_cnt=0 clear in the same timestep could overwrite a
+        // wg_cnt=1 done drive (and vice versa) before it reached the DUT.
+        // The set drive is edge-synchronized (extra @(drv_ck) before
+        // return_collect_signal(t,1,...)) so the done=1 lands on its own
+        // clock edge and the loop-top clear lands on the next one: the pulse
+        // can never be swallowed even when the random latency is 0.
+        else begin
+            return_collect_signal(t, 0, 0, 0);
+            wait(psc_singleton.ldlstmb_done_q[QPPU_IDX].size() > 0);
+            data = psc_singleton.ldlstmb_done_q[QPPU_IDX].pop_front(); //get from l1lstx driver
+            // LDLSTMB done delay: config ldlstmb_rd_done_latency = -1 ->
+            // per-event urandom (random case); other value -> that fixed
+            // delay. Default config value is -1. The per-QPPU override
+            // qppu_ldlstmb_rd_done_latency (-1 = off) pins this QPPU's done
+            // return so directed tests can hold one QPPU slow while the
+            // others return immediately.
+            `uvm_info(get_type_name(), $sformatf("Get  Last ldlstmb_done wg_cnt=%0d group_id=%0d", data.wg_cnt, data.group_id), UVM_LOW)
+            pipeline_sim(int'($time), 0, data.cap_time,
+                         (m_config.qppu_ldlstmb_rd_done_latency != -1)
+                           ? m_config.qppu_ldlstmb_rd_done_latency
+                           : path_done_latency(m_config.ldlstmb_rd_done_latency,
+                                               0, rand_return_mode ? 8 : 0)
+                         + mma_done_stagger_cycles());
+            @(qppu2mma_vif.drv_ck);
+            return_collect_signal(t, 1, maxDataWidth'(data), data.wg_cnt);
+            `uvm_info(get_type_name(), $sformatf("Return  Last ldlstmb_done wg_cnt=%0d group_id=%0d", data.wg_cnt, data.group_id), UVM_LOW)
+            continue;
+        end
+    end
+endtask
+
+function int pscQppuCtrlDriver::mma_done_quota();
+    if (!m_config.mma_done_quota_en)
+        return 0;
+    case (QPPU_IDX)
+        0: return m_config.mma_done_quota_0;
+        1: return m_config.mma_done_quota_1;
+        2: return m_config.mma_done_quota_2;
+        default: return m_config.mma_done_quota_3;
+    endcase
+endfunction
+
+function int pscQppuCtrlDriver::mma_done_stagger_cycles();
+    if (m_config.mma_done_stagger_delay <= 0)
+        return 0;
+    if (QPPU_IDX == 0)
+        return m_config.mma_done_stagger_delay + m_config.mma_done_qppu0_extra_delay;
+    return m_config.mma_done_stagger_delay;
+endfunction
+
+task pscQppuCtrlDriver::qppu_mma_return_taken(psceQppuMmaTransType t, bit wg_cnt = 0);
+    forever begin
+        @(qppu2mma_vif.drv_ck);
+        qppu_mma_taken_signal(t, 0, wg_cnt); // only 2wg chekdep client need this taken signals
+        if((t == pscvLdlstmbChekDep) && (ppu2qppumma_ldlstmb_mbshift_taken_cnter[t][wg_cnt].size() > 0))begin
+            int cap_time;
+            int taken_delay;
+            cap_time = ppu2qppumma_ldlstmb_mbshift_taken_cnter[t][wg_cnt].pop_front();
+            taken_delay = path_done_latency(m_config.ldlstmb_chkdep_taken_delay,
+                                taken_delay, 0)
+                          + mma_done_stagger_cycles();
+            pipeline_sim(int'($time), 0, cap_time, taken_delay);
+            qppu_mma_taken_signal(t, 1, wg_cnt);
+        end
+        else if(ppu2qppumma_taken_cnter[t].size()> 0)begin
+            int cap_time;
+            int taken_delay;
+            cap_time = ppu2qppumma_taken_cnter[t].pop_front();
+            // Source-request taken returns after a per-event urandom delay
+            // in random tests; the LDLSTMB chkdep taken (this QPPU's credit
+            // release) additionally honors config ldlstmb_chkdep_taken_delay
+            // (-1 = default urandom window, other = fixed delay). The
+            // per-QPPU override qppu_mbshift_taken_delay (-1 = off) pins the
+            // MBSHIFT src-req taken of this QPPU for slow-QPPU tests.
+            taken_delay = (t == pscvMbShift && m_config.qppu_mbshift_taken_delay != -1)
+                            ? m_config.qppu_mbshift_taken_delay
+                            : rand_return_delay(0, rand_return_mode ? 4 : 0);
+
+
+            pipeline_sim(int'($time), 0, cap_time, taken_delay);
+            qppu_mma_taken_signal(t, 1, wg_cnt);
+        end
+
+    end
+endtask
+
+task pscQppuCtrlDriver::qppu_mma_taken_signal(psceQppuMmaTransType t, bit valid, bit wg_cnt = 0);
+    case(t)
+        pscvSfa:begin
+            qppu2mma_vif.drv_ck.ppu2qppu_req_umma_sfa_taken <= valid;
+        end
+        pscvSfb:begin
+            qppu2mma_vif.drv_ck.ppu2qppu_req_umma_sfb_taken <= valid;
+        end
+        pscvA:begin
+            qppu2mma_vif.drv_ck.ppu2qppu_req_umma_a_taken <= valid;
+        end
+        pscvMeta:begin
+            qppu2mma_vif.drv_ck.ppu2qppu_req_umma_meta_taken<= valid;
+        end
+        pscvMbShift:begin
+            qppu2mma_vif.drv_ck.ppu2qppu_req_umma_mbshift_taken<= valid;
+        end
+        pscvLdlstmbChekDep:begin
+            if(wg_cnt == 0)
+                qppu2mma_vif.drv_ck.ppu2qppu_one_wg_ldlstmb_chkdep_instr_taken <= valid;
+            else
+                qppu2mma_vif.drv_ck.ppu2qppu_two_wg_ldlstmb_chkdep_instr_taken <= valid;
+        end
+    endcase
+endtask
+
+function pscQppuCtrlDriver::return_collect_signal(psceQppuMmaTransType t, bit valid, maxDataWidth data_in, bit wg_cnt);
+    case(t)
+        pscvUop:begin
+            pscsUmmaUopDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_umma_uop_done  <= valid;
+            qppu2mma_vif.drv_ck.qppu2ppu_umma_wg_cnt <= data.wg_cnt;
+            qppu2mma_vif.drv_ck.qppu2ppu_umma_uop_is_last <= data.is_last;
+        end
+        pscvSfa:begin
+            pscsMmaRsrcQppuDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_sfa_rd_done_entry_id  <= data.entry_id;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_sfa_rd_done  <= valid;
+        end
+        pscvSfb:begin
+            pscsMmaRsrcQppuDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_sfb_rd_done_set_id  <= data.set_id;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_sfb_rd_done_entry_id  <= data.entry_id;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_sfb_rd_done  <= valid;
+        end
+        pscvA:begin
+            pscsMmaRsrcQppuDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_a_rd_done_entry_id  <= data.entry_id;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_a_rd_done  <= valid;
+        end
+        pscvMeta:begin
+            pscsMmaRsrcQppuDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_meta_rd_done_entry_id  <= data.entry_id;
+            qppu2mma_vif.drv_ck.qppu2ppu_req_umma_meta_rd_done  <= valid;
+        end
+        pscvMbShift:begin
+            pscsMmaInsDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_mbshift_done  <= valid;
+            qppu2mma_vif.drv_ck.qppu2ppu_mbshift_wg_cnt <= data.wg_cnt;
+            qppu2mma_vif.drv_ck.qppu2ppu_mbshift_group_id <= data.group_id;
+        end
+        pscvLdlstmb:begin
+            pscsMmaInsDone data;
+            data = data_in;
+            qppu2mma_vif.drv_ck.qppu2ppu_ldlstmb_done  <= valid;
+            qppu2mma_vif.drv_ck.qppu2ppu_ldlstmb_wg_cnt <= data.wg_cnt;
+            qppu2mma_vif.drv_ck.qppu2ppu_ldlstmb_group_id <= data.group_id;
+        end
+    endcase
+endfunction
+`endif // PSCQPPUCTRL_DRIVER_SV
