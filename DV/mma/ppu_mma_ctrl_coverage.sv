@@ -374,10 +374,9 @@ module ppu_mma_ctrl_coverage(
     input [3*32-1:0] uop_d_addr_vec_1,
     input [2:0] uop_wb_vld_0,
     input [2:0] uop_wb_vld_1,
-    // uop_id of the stalled candidate and of the last uop of its own
-    // instruction, per stream. uop_id runs 0..last, so (uop_id, is_last)
-    // tells whether the stall hit the lowest / a middle / the highest uop
-    // of that instruction's uop sequence for this QPPU.
+    input [1:0]      uu_local_entry_check,
+    input [1:0]      uu_remote_entry_d0,
+    // D0 candidate metadata before the WB check registers.
     input [5:0]      uop_stall_uop_id_local,
     input            uop_stall_is_last_local,
     input [5:0]      uop_stall_uop_id_remote,
@@ -718,13 +717,31 @@ module ppu_mma_ctrl_coverage(
     wire blk_local, blk_remote, ev_uu_wb_stall;
     logic uu_wb_stalled_q;
 
-    // Sample the selected UOP and WB vectors on the first blocked edge.
-    assign blk_local = ((uop_instr_0_local_is_top & ~uop_instr_0_local_grant) |
-                        (uop_instr_1_local_is_top & ~uop_instr_1_local_grant)) &
-                       ~uop_instr_local_wb_check_pass;
-    assign blk_remote = ((uop_instr_0_remote_is_top & ~uop_instr_0_remote_grant) |
-                         (uop_instr_1_remote_is_top & ~uop_instr_1_remote_grant)) &
-                        ~uop_instr_remote_wb_check_pass;
+    // R43: capture D0 metadata alongside check_info, even without a grant.
+    // An invalid top must mask any address retained by the check registers.
+    logic uop_local_check_valid_q, uu_remote_check_valid_q;
+    logic [1:0] uu_remote_entry_q;
+    logic [5:0] uu_local_id_q, uu_remote_id_q;
+    logic uu_local_last_q, uu_remote_last_q;
+    always @(posedge clk) begin
+        if (!reset_) begin
+            uu_remote_check_valid_q <= 1'b0;
+            uu_remote_entry_q <= '0;
+            {uu_local_id_q, uu_local_last_q} <= '0;
+            {uu_remote_id_q, uu_remote_last_q} <= '0;
+        end else begin
+            uu_remote_check_valid_q <= uop_instr_0_remote_is_top ^ uop_instr_1_remote_is_top;
+            if (uop_instr_0_local_is_top ^ uop_instr_1_local_is_top)
+                {uu_local_id_q, uu_local_last_q} <= {uop_stall_uop_id_local, uop_stall_is_last_local};
+            if (uop_instr_0_remote_is_top ^ uop_instr_1_remote_is_top) begin
+                uu_remote_entry_q <= uu_remote_entry_d0;
+                {uu_remote_id_q, uu_remote_last_q} <= {uop_stall_uop_id_remote, uop_stall_is_last_remote};
+            end
+        end
+    end
+    // Both RTL grant paths require wb_check_pass.
+    assign blk_local  = uop_local_check_valid_q & ~uop_instr_local_wb_check_pass;
+    assign blk_remote = uu_remote_check_valid_q & ~uop_instr_remote_wb_check_pass;
     assign ev_uu_wb_stall = reset_ & (blk_local | blk_remote) & ~uu_wb_stalled_q;
 
     // Keep one event per continuous stall across both streams.
@@ -868,7 +885,6 @@ module ppu_mma_ctrl_coverage(
     umma_dmode_e  uop_owner_dmode;
     logic         uop_owner_dmode_valid;
     // R01: pipeline the selected Local D0 candidate alongside RTL check inputs.
-    logic         uop_local_check_valid_q;
     logic [2:0]   uop_local_check_dmode_q;
     always @(posedge clk) begin
         if (!reset_) begin
@@ -913,9 +929,7 @@ module ppu_mma_ctrl_coverage(
     // Use the same blocked side as cand_col. A stalled slot has no issue_en.
     wire [1:0] uu_stall_entry_id;
     wire [1:0] instruction_distance_bitmap;
-    assign uu_stall_entry_id = (blk_local ? uop_instr_0_local_is_top :
-                                            uop_instr_0_remote_is_top) ?
-                               d0_instr_0_entry_id : d0_instr_1_entry_id;
+    assign uu_stall_entry_id = blk_local ? uu_local_entry_check : uu_remote_entry_q;
     assign instruction_distance_bitmap =
         (ev_uu_wb_stall && (uu_stall_entry_id < 2'd3) && umma_entry_cov[uu_stall_entry_id].valid)
         ? umma_entry_cov[uu_stall_entry_id].distance_bitmap : 2'b00;
@@ -4984,14 +4998,8 @@ endgroup : cg_umma_ppu2peer_req
                         begin : uop_id_observation
                             logic [5:0] sid;
                             logic       slast;
-                            if (blk_local) begin
-                                sid   = uop_stall_uop_id_local;
-                                slast = uop_stall_is_last_local;
-                            end
-                            else begin
-                                sid   = uop_stall_uop_id_remote;
-                                slast = uop_stall_is_last_remote;
-                            end
+                            sid   = blk_local ? uu_local_id_q : uu_remote_id_q;
+                            slast = blk_local ? uu_local_last_q : uu_remote_last_q;
                             stalled_uop_id_value = sid;
                             stalled_uop_id_position   = slast       ? 2 :
                                                   (sid == 6'd0) ? 0 : 1;
@@ -5350,12 +5358,14 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .uop_d_addr_vec_1(u_uop_issue_ctrl.uop_instr_wb_d_mb_addr_vector_1),
     .uop_wb_vld_0(u_uop_issue_ctrl.uop_instr_wb_vector_valid_0),
     .uop_wb_vld_1(u_uop_issue_ctrl.uop_instr_wb_vector_valid_1),
+    .uu_local_entry_check(u_uop_issue_ctrl.u_uop_issue_check.umma_instr_local_entry_id_flop),
+    .uu_remote_entry_d0(u_uop_issue_ctrl.u_uop_issue_check.umma_instr_remote_entry_id),
     .uop_stall_uop_id_local(u_uop_issue_ctrl.d0_uop_instr_local_uop_id),
-    .uop_stall_is_last_local(u_uop_issue_ctrl.d0_instr_0_local_is_top ?
+    .uop_stall_is_last_local(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_0_local_is_top ?
                              u_uop_issue_ctrl.uop_instr_0_local_is_last :
                              u_uop_issue_ctrl.uop_instr_1_local_is_last),
     .uop_stall_uop_id_remote(u_uop_issue_ctrl.d0_uop_instr_remote_uop_id),
-    .uop_stall_is_last_remote(u_uop_issue_ctrl.d0_instr_0_remote_is_top ?
+    .uop_stall_is_last_remote(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_0_remote_is_top ?
                               u_uop_issue_ctrl.uop_instr_0_remote_is_last :
                               u_uop_issue_ctrl.uop_instr_1_remote_is_last),
     .uop_instr_remote_wb_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_wb_check_pass),
