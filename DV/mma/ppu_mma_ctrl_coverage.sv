@@ -4573,6 +4573,8 @@ endgroup : cg_umma_ppu2peer_req
     // (events are one-cycle pulses; groups sample on the cycle they fire)
     always @(posedge clk) begin
         if (reset_) begin
+            if (b_d0_entry_ok === 1'b1)
+                u_cg_umma_b_keep_reuse.sample();
             if ((b_d0_entry_ok === 1'b1) && b_instr_chain_match) begin
                 u_cg_umma_b_instr_reuse_chain.sample();
                 u_cg_b_reuse_hit_chain.sample();
