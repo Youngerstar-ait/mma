@@ -837,18 +837,25 @@ module ppu_mma_ctrl_coverage(
     // resolved through that uop's own entry_id (see cp_issued_uop_dmode)
     umma_dmode_e  uop_owner_dmode;
     logic         uop_owner_dmode_valid;
+    // R01: pipeline the selected Local D0 candidate alongside RTL check inputs.
+    logic         uop_local_check_valid_q;
+    logic [2:0]   uop_local_check_dmode_q;
+    always @(posedge clk) begin
+        if (!reset_) begin
+            uop_local_check_valid_q <= 1'b0;
+            uop_local_check_dmode_q <= '0;
+        end else begin
+            uop_local_check_valid_q <= uop_instr_0_local_is_top ^ uop_instr_1_local_is_top;
+            if (uop_instr_0_local_is_top ^ uop_instr_1_local_is_top)
+                uop_local_check_dmode_q <= umma_instr_local_d_mode;
+        end
+    end
     // ev_uop_issue is a registered pulse: it fires one cycle after the RTL
     // asserted ppu2qppu_0_req_uop_valid, while every signal that describes that
     // uop (entry_id, the per-resource check verdicts, the arbiter pops) is
     // combinational and has already moved on to the NEXT uop by then. These
     // registers latch the issue-cycle values so the sample reads the uop the
     // pulse actually belongs to.
-    logic [1:0]   uop_issue_entry_id_q;
-    logic         uop_issue_b_ack_pass_q;
-    logic         uop_issue_wb_pass_q;
-    logic         uop_issue_sfb_pass_q;
-    logic         uop_issue_cmask_ready_q;
-    logic         uop_issue_peer_remote_pass_q;
     logic [2:0]   uop_issue_dmode_q;
     logic         uop_issue_remote_b_pass_q;
     logic [6:0]   uop_issue_ack_size_q;
@@ -1623,8 +1630,7 @@ module ppu_mma_ctrl_coverage(
     // failing one IS the blocker - no priority guess and no relying on monitor
     // outstanding counters. Priority follows the RTL AND term order in
     // uop_instr_local_check_pass: b-ack, sfb, wb, peer-remote, cmask.
-    // The verdicts are passed in, because they must be the values latched on
-    // the issue cycle (see uop_issue_*_q), not whatever is on the wires now.
+    // Verdicts are sampled at the registered Local check stage, not E0.
     //   0 = nothing failed (uop went straight through)
     //   1 = B acknowledgement (local B data not ready)
     //   2 = remote-B / peer data not ready
@@ -1864,12 +1870,6 @@ module ppu_mma_ctrl_coverage(
             // Latch what describes THIS uop on the raw issue cycle, so the
             // registered ev_uop_issue pulse below still sees its own uop.
             if (ppu2qppu_0_req_uop_valid & ~ppu2qppu_0_req_uop_pkt.is_dummy) begin
-                uop_issue_entry_id_q         <= ppu2qppu_0_req_uop_entry_id;
-                uop_issue_b_ack_pass_q       <= uop_instr_local_b_ack_check_pass;
-                uop_issue_wb_pass_q          <= uop_instr_local_wb_check_pass;
-                uop_issue_sfb_pass_q         <= uop_instr_local_sfb_check_pass;
-                uop_issue_cmask_ready_q      <= uop_instr_local_cmask_ready;
-                uop_issue_peer_remote_pass_q <= uop_instr_local_peer_remote_check_pass;
                 uop_issue_dmode_q            <= umma_instr_local_d_mode;
                 uop_issue_remote_b_pass_q    <= uop_instr_remote_b_check_pass;
                 uop_issue_ack_size_q         <= umma_instr_remote_b_ack_check_size;
@@ -3731,7 +3731,7 @@ endgroup : cg_umma_sfb_set_use
 covergroup cg_umma_uop_issue;
     option.per_instance = 1;
 
-    dmode_cp : coverpoint dmode_e {
+    dmode_cp : coverpoint uop_owner_dmode iff (uop_owner_dmode_valid) {
         bins s1x4f = {DMODE_S1X4F};
         bins s2x2f = {DMODE_S2X2F};
         bins s4x1h = {DMODE_S4X1H};
@@ -3740,7 +3740,7 @@ covergroup cg_umma_uop_issue;
         bins d4x1h = {DMODE_D4X1H};
         bins d4x1f = {DMODE_D4X1F};
     }
-    // Which RTL check actually held the granted uop. Values come from the
+    // Which RTL check holds the selected Local candidate. Values come from the
     // combinational verdicts of uop_issue_check, so this is the real blocker,
     // not a monitor-side inference. 0 means the uop passed cleanly.
     cp_uop_blocker : coverpoint uop_blocking_source {
@@ -4742,24 +4742,23 @@ endgroup : cg_umma_ppu2peer_req
                 u_cg_umma_sfb_uop_use.sample(sfb_req_vector_q);
                 u_cg_umma_sfb_set_use.sample(sfb_req_vector_q);
             end
-            if (ev_uop_issue) begin
-                // uop-issue observations (was hardcoded 0/0/0)
-                // blocker: which operand source this uop last waited on.
-                // Sampled from the source-read completion history of this
-                // instruction: the blocker is the source whose read done
-                // has NOT yet fired while its request is outstanding, in
-                // priority a > b > meta > sfa > sfb; if all reads are done
-                // or none outstanding the uop was not source-blocked (0).
-                uop_blocking_source  = uop_blocker_calc(uop_issue_b_ack_pass_q,
-                                                        uop_issue_peer_remote_pass_q,
-                                                        uop_issue_sfb_pass_q,
-                                                        uop_issue_wb_pass_q,
-                                                        uop_issue_cmask_ready_q);
-                // owner-aligned d-mode: the issued uop's own entry_id selects
-                // the instruction that owns it, so a stale dmode_rtl from a
-                // newer accept cannot be attributed to this uop.
-                uop_owner_dmode_valid = umma_entry_cov[uop_issue_entry_id_q].valid;
-                uop_owner_dmode = umma_dmode_e'(umma_entry_cov[uop_issue_entry_id_q].dmode);
+            // R01: sample each valid Local check opportunity, including stalls.
+            // D0 owner/mode is registered in parallel with RTL check inputs;
+            // the five verdicts below describe that registered candidate.
+            if (uop_local_check_valid_q &&
+                !$isunknown({uop_local_check_dmode_q,
+                             uop_instr_local_b_ack_check_pass,
+                             uop_instr_local_peer_remote_check_pass,
+                             uop_instr_local_sfb_check_pass,
+                             uop_instr_local_wb_check_pass,
+                             uop_instr_local_cmask_ready})) begin
+                uop_blocking_source = uop_blocker_calc(uop_instr_local_b_ack_check_pass,
+                                                       uop_instr_local_peer_remote_check_pass,
+                                                       uop_instr_local_sfb_check_pass,
+                                                       uop_instr_local_wb_check_pass,
+                                                       uop_instr_local_cmask_ready);
+                uop_owner_dmode_valid = (uop_local_check_dmode_q <= 3'd6);
+                uop_owner_dmode = umma_dmode_e'(uop_local_check_dmode_q);
                 u_cg_umma_uop_issue.sample();
             end
             // cg_umma_uop_arbitration samples D0 directly on posedge clk.
@@ -5350,7 +5349,7 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .uop_instr_local_b_ack_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_b_ack_check_pass),
     .uop_instr_local_wb_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_wb_check_pass),
     .uop_instr_local_sfb_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_sfb_check_pass),
-    .uop_instr_local_cmask_ready(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_cmask_ready),
+    .uop_instr_local_cmask_ready(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_cmask_ready_flop),
     .uop_instr_remote_sfb_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_sfb_check_pass),
     .ppu2qppu_0_req_uop_entry_id(u_uop_issue_ctrl.ppu2qppu_0_req_uop_entry_id),
     .uop_instr_0_local_fifo_empty(u_uop_issue_ctrl.uop_instr_0_local_fifo_empty),
