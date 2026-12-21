@@ -367,15 +367,11 @@ module ppu_mma_ctrl_coverage(
     input            fifo_top_is_mbshift_2wg,
     input [15:0] ldlstmb_addr_1wg,
     input [15:0] ldlstmb_addr_2wg,
-    // uop issue ctrl wb-shift vectors: the per-uop D column stream used for
-    // umma->umma RAW hazard classification (3 x 32b d mb addresses + valids)
+    // Three 32-bit D addresses and their valid bits per WB vector.
     input [3*32-1:0] uop_d_addr_vec_0,
     input [3*32-1:0] uop_d_addr_vec_1,
     input [2:0] uop_wb_vld_0,
     input [2:0] uop_wb_vld_1,
-    // per-wb-entry is_half, needed for the RTL lane/is_half compare term
-    input [2:0] uop_is_half_vec_0,
-    input [2:0] uop_is_half_vec_1,
     // uop_id of the stalled candidate and of the last uop of its own
     // instruction, per stream. uop_id runs 0..last, so (uop_id, is_last)
     // tells whether the stall hit the lowest / a middle / the highest uop
@@ -395,6 +391,8 @@ module ppu_mma_ctrl_coverage(
     // (valid & simple_age match). Needed because wb_check_pass is a single
     // shared verdict computed for the selected uop only, so "blocked" must be
     // attributed to a slot using is_top, not a valid-OR.
+    input [1:0]      d0_instr_0_entry_id,
+    input [1:0]      d0_instr_1_entry_id,
     input            uop_instr_0_local_is_top,
     input            uop_instr_1_local_is_top,
     input            uop_instr_0_remote_is_top,
@@ -438,13 +436,11 @@ module ppu_mma_ctrl_coverage(
     input            uop_instr_1_local_fifo_empty,
     input            uop_instr_0_remote_fifo_empty,
     input            uop_instr_1_remote_fifo_empty,
-    // candidate uop D address / is_half, taken from the SAME flops the RTL
-    // compare uses (uop_instr_*_d_mb_addr_flop / *is_half_flop), so the
-    // coverage-side classification sees exactly the values the RTL tested.
+    // Candidate address and vector selection from the same RTL check stage.
     input [31:0]     uop_instr_local_d_mb_addr_flop,
-    input            uop_instr_local_is_half_flop,
+    input            uop_instr_local_d_2x2_flop,
     input [31:0]     uop_instr_remote_d_mb_addr_flop,
-    input            uop_instr_remote_is_half_flop,
+    input            uop_instr_remote_d_2x2_flop,
     // this PPU's identity. Checkpoint R107: bound directly to the ppu_id
     // signal inside the dut_mma bind scope (see the bind comment); the
     // +ppu_id plusarg (top_env_config.ppu_id source) remains as the
@@ -492,6 +488,7 @@ module ppu_mma_ctrl_coverage(
         // B-reuse instruction that never issued a read is a reuse hit.
         logic         b_rd_issued;
         logic         sfb_first_uop_seen;
+        logic [1:0]   distance_bitmap; // D overlap at accept, newest live predecessor first
     } umma_entry_cov_t;
     umma_entry_cov_t umma_entry_cov[3];
 
@@ -738,7 +735,7 @@ module ppu_mma_ctrl_coverage(
 
     // uop issue ctrl: arbitration mode + grant winner
     // candidate ages at arbitration time
-    // writeback shift vectors (dependency gate)
+    // Writeback valid vectors (dependency gate)
 
     // depchk-driven dependency vectors (driven at instr_issue_ctrl level)
 
@@ -876,7 +873,15 @@ module ppu_mma_ctrl_coverage(
         (arb_local_b_cnt >  {3'd0, arb_remote_b_cnt}) ? 2'd0 :
         (arb_local_b_cnt == {3'd0, arb_remote_b_cnt}) ? 2'd1 : 2'd2;
     int unsigned  umma_to_umma_column_overlap;
-    logic [2:0]   instruction_distance_bitmap;
+    // Use the same blocked side as cand_col. A stalled slot has no issue_en.
+    wire [1:0] uu_stall_entry_id;
+    wire [1:0] instruction_distance_bitmap;
+    assign uu_stall_entry_id = (blk_local ? uop_instr_0_local_is_top :
+                                            uop_instr_0_remote_is_top) ?
+                               d0_instr_0_entry_id : d0_instr_1_entry_id;
+    assign instruction_distance_bitmap =
+        (ev_uu_wb_stall && (uu_stall_entry_id < 2'd3) && umma_entry_cov[uu_stall_entry_id].valid)
+        ? umma_entry_cov[uu_stall_entry_id].distance_bitmap : 2'b00;
     int unsigned  async_to_umma_producer_type, consumer_sparse_enable, consumer_block_scaling_enable, consumer_reuse_profile, async_to_umma_wgcnt;
     // FC-DEP-UU-01/05/06/07: -1 = no real overlap this event (not sampled)
     int           umma_to_umma_uop_overlap_class;
@@ -955,11 +960,6 @@ module ppu_mma_ctrl_coverage(
     // FC-DEP-UU-04 needs. A plain counter cannot express this (it never
     // resets, so "adjacent" would only ever fire once).
     int unsigned  umma_accept_order_queue[$];
-    // FC-DEP-UU-04/07 predecessor-dependency bitmap for the most recent
-    // instruction-level compare: bit i set means this instruction depends on
-    // the predecessor (i+1) accepts back. Latched at accept time and consumed
-    // by the uop-level stall sample.
-    logic [2:0]   instruction_distance_latched;
     // ---- async (LDLSTMB / MBSHIFT) inflight queue ----
     // RTL only exposes per-QPPU done pulses plus the 1WG per-class waiting
     // FIFOs, so the "an async instruction is still running" fact is rebuilt
@@ -1058,7 +1058,6 @@ module ppu_mma_ctrl_coverage(
             src_outst_a_q <= 0; src_outst_b_q <= 0;
             src_outst_meta_q <= 0; src_outst_sfa_q <= 0; src_outst_sfb_q <= 0;
             umma_accept_order_queue.delete();
-            instruction_distance_latched = 3'b000;
             async_q.delete();
             ml_seq_cls_q <= 0; ml_pair_run_q <= 0; ml_last_wg_q <= 0;
             ml_last_was_mbshift_q <= 1'b0;
@@ -1305,8 +1304,79 @@ module ppu_mma_ctrl_coverage(
                     ((umma_accept_order_queue[q_i] == 2) && entry_2_clear))
                     umma_accept_order_queue.delete(q_i);
             end
-            if (umma_instr_valid_i)
+            // Compute after clear removal and push in this same process.
+            if (umma_instr_valid_i) begin : uu_instr_lvl
+                int          e_i, overlap_class, best_overlap_class, best_overlap_entry;
+                int unsigned pc_addr, pc_w, cc_addr, cc_w;
+                logic [2:0]  cdmode_i;
+                logic        entry_is_live, cons_acc;
+                logic [1:0]  predecessor_dependency_bitmap;
+                cc_addr  = umma_instr_bundle_i.g_umma.d_mb_addr[15:0];
+                // n_size encodes N/8. Both D windows use [start, start + N).
+                cc_w     = int'(umma_instr_bundle_i.g_umma.n_size) << 3;
+                cdmode_i = dmode_rtl;
+                // acc gates matrix-D entirely: a consumer with acc=0 does
+                // not read D at all, so no producer can be a RAW source for
+                // it and the whole pair is skipped. Producer acc needs no
+                // separate test on this path.
+                cons_acc = umma_instr_bundle_i.g_umma.acc;
+                best_overlap_class   = -1;
+                best_overlap_entry = -1;
+                predecessor_dependency_bitmap  = 2'b00;
                 umma_accept_order_queue.push_back(entry_id_nxt);
+                // Three slots including the consumer leave at most two predecessors.
+                for (int q_i = umma_accept_order_queue.size() - 2; q_i >= 0; q_i--) begin
+                    int unsigned back;
+                    back = (umma_accept_order_queue.size() - 2) - q_i;
+                    if (back > 1) break;
+                    e_i = umma_accept_order_queue[q_i];
+                    // the entry may have been reallocated to another
+                    // instruction already, or be releasing this cycle
+                    entry_is_live = umma_entry_cov[e_i].valid &&
+                             (umma_entry_cov[e_i].common.opcode == OP_UMMA) &&
+                             !((e_i == 0 && entry_0_clear) ||
+                               (e_i == 1 && entry_1_clear) ||
+                               (e_i == 2 && entry_2_clear));
+                    if (!entry_is_live) continue;
+                    pc_addr = umma_entry_cov[e_i].instr_info.d_mb_addr[15:0];
+                    pc_w    = int'(umma_entry_cov[e_i].instr_info.n_size) << 3;
+                    // Adjacent windows have no common column.
+                    if ((pc_addr < (cc_addr + cc_w)) &&
+                        (cc_addr < (pc_addr + pc_w))) begin
+                        overlap_class = classify_range_overlap(pc_addr, pc_w, cc_addr, cc_w);
+                        predecessor_dependency_bitmap[back] = 1'b1;
+                        // The newest match wins ties.
+                        if ((best_overlap_class < 0) || (overlap_class < best_overlap_class)) begin
+                            best_overlap_class   = overlap_class;
+                            best_overlap_entry = e_i;
+                        end
+                    end
+                end
+                // Blocking on purpose: the covergroup is sampled in this
+                // same time step, so a non-blocking update would be seen
+                // as the previous value.
+                umma_to_umma_instruction_overlap_class = best_overlap_class;
+                blocking_instruction_entry_id    = best_overlap_entry;
+                consumer_accumulate_enable      = cons_acc;
+                // ---- the compared PAIR's attributes, assigned here so all
+                // of them describe the SAME (producer, consumer) pair on the
+                // SAME cycle: producer = the resident UMMA entry that
+                // overlapped, consumer = the instruction accepted now. ----
+                if (best_overlap_class >= 0) begin
+                    producer_wgcnt = umma_entry_cov[best_overlap_entry].common.wg_cnt;
+                    consumer_wgcnt = umma_instr_common_info_i.wg_cnt;
+                    producer_dmode     = umma_entry_cov[best_overlap_entry].dmode;
+                    consumer_dmode     = cdmode_i;
+                end
+                // Overwrite even on no match. Whole-entry clear/reset also clears this field.
+                umma_entry_cov[entry_id_nxt].distance_bitmap <= predecessor_dependency_bitmap;
+                // acc=0 on the consumer means it does not touch D, so the
+                // pair is not a matrix-D RAW and nothing is sampled. That
+                // is the only acc test needed: the producer side is moot.
+                if ((best_overlap_class >= 0) && cons_acc) begin
+                    u_cg_dep_umma_to_umma_instr.sample();
+                end
+            end
 
             // ---- async inflight queue (LDLSTMB / MBSHIFT) ----
             // Push on accept, decrement the head on each matching per-QPPU done
@@ -1513,49 +1583,25 @@ module ppu_mma_ctrl_coverage(
 
 
     // dependency overlap classification: producer [ps,ps+pw) vs consumer
-    // [cs,cs+cw); 0=exact 1=producer_contains_consumer 2=consumer_contains
-    // _producer 3=partial edge overlap
+    // [cs,cs+cw). Call only for intersecting windows.
+    // 0 exact, 1 producer contained, 2 consumer contained, 3 partial.
     function automatic int unsigned classify_range_overlap(
         int unsigned ps, int unsigned pw, int unsigned cs, int unsigned cw);
         if (ps == cs && pw == cw)         return 0;
-        if (ps <= cs && ps+pw >= cs+cw)   return 1;
-        if (cs <= ps && cs+cw >= ps+pw)   return 2;
+        if (cs <= ps && cs+cw >= ps+pw)   return 1;
+        if (ps <= cs && ps+pw >= cs+cw)   return 2;
         return 3;
     endfunction
 
-    // FC-DEP-UU-01: classify the overlap between ONE in-flight RTL wb-vector
-    // entry and the candidate uop, mirroring gc_ppu_mma_uop_issue_check's
-    // real compare (which is an OR of three conditions, NOT a plain range
-    // test):
-    //   col_disjoint : cand_high_col < ent_col
-    //   col_disjoint : cand_col      > ent_high_col
-    //   lane_disjoint: same is_half AND lane_id differs
-    // i.e. RTL stalls only when BOTH the 8-col windows overlap AND the
-    // lane/half domains are compatible. Returns -1 when RTL would NOT stall
-    // on this entry (disjoint => not a target bin, never a classification).
-    //   ent_*  : wb entry   {lane_id[4:0], column_id[15:0]} + is_half
-    //   cand_* : candidate uop d_mb_address {lane_id[4:0], column_id[15:0]}
-    //            + is_half
-    // Window width is 8 columns for every UMMA D write (RTL uses +7).
-    function automatic int unsigned classify_uop_writeback_entry_overlap(
-        logic [31:0] ent_addr, logic ent_half,
-        logic [31:0] cand_addr, logic cand_half);
-        int unsigned ent_col, ent_hi, cand_col, cand_hi;
-        logic [4:0]  ent_lane, cand_lane;
-        bit          col_overlap, lane_disjoint;
-        ent_col   = ent_addr[15:0];
-        ent_hi    = ent_addr[15:0] + 16'd7;
-        ent_lane  = ent_addr[20:16];
-        cand_col  = cand_addr[15:0];
-        cand_hi   = cand_addr[15:0] + 16'd7;
-        cand_lane = cand_addr[20:16];
-        // RTL: pass when either column side is disjoint
-        col_overlap   = !((cand_hi < ent_col) || (cand_col > ent_hi));
-        // RTL: pass when same is_half and lane differs
-        lane_disjoint = (cand_half == ent_half) && (cand_lane != ent_lane);
-        if (!col_overlap || lane_disjoint)
-            return -1;            // RTL does not stall on this entry
-        return classify_range_overlap(ent_col, 8, cand_col, 8);
+    // FC-DEP-UU-01: the RTL compares two inclusive 8-column windows.
+    function automatic int signed classify_uop_writeback_entry_overlap(
+        input logic [15:0] ent_col, input logic [15:0] cand_col);
+        logic [15:0] ent_hi, cand_hi;
+        ent_hi  = ent_col  + 16'd7;
+        cand_hi = cand_col + 16'd7;
+        if ((cand_hi >= ent_col) && (cand_col <= ent_hi))
+            return classify_range_overlap(ent_col, 8, cand_col, 8);
+        return -1;
     endfunction
 
     // last 8-column round index for the current instruction:
@@ -1894,107 +1940,7 @@ module ppu_mma_ctrl_coverage(
             two_wg_a_rd_d_vec_q <= two_wg_a_rd_d_vec;
             two_wg_d_wr_d_vec_q <= two_wg_d_wr_d_vec;
 
-            // ---- instruction-level D overlap + dmode pair ----
-            // Computed at umma_instr_valid (decode-accept) time from the entry
-            // shadow table, which already holds each accepted instruction's
-            // opcode / d_mb_addr / n_size / dmode / wg_cnt and is invalidated
-            // by entry_clear. Consumer is the instruction being accepted this
-            // cycle; producers are all resident UMMA entries whose uops are not
-            // all done yet. Everything is read on the same edge.
-            //
-            // Two same-cycle hazards are excluded explicitly:
-            //  * entry_id_nxt: the entry being ALLOCATED to this consumer, so
-            //    its current contents are about to be overwritten and can never
-            //    be this consumer's producer;
-            //  * entry_N_clear: the producer was released this cycle, i.e. its
-            //    uops are all done - not a dependency.
             if (umma_instr_valid_i) begin
-                begin : uu_instr_lvl
-                    int          e_i, overlap_class, best_overlap_class, best_overlap_entry;
-                    int unsigned pc_addr, pc_w, cc_addr, cc_w;
-                    logic [2:0]  cdmode_i;
-                    logic        entry_is_live, cons_acc;
-                    logic [2:0]  predecessor_dependency_bitmap;
-                    cc_addr  = umma_instr_bundle_i.g_umma.d_mb_addr[15:0];
-                    cc_w     = (int'(umma_instr_bundle_i.g_umma.n_size) + 1) << 3;
-                    cdmode_i = dmode_rtl;
-                    // acc gates matrix-D entirely: a consumer with acc=0 does
-                    // not read D at all, so no producer can be a RAW source for
-                    // it and the whole pair is skipped. Producer acc needs no
-                    // separate test on this path.
-                    cons_acc = umma_instr_bundle_i.g_umma.acc;
-                    best_overlap_class   = -1;
-                    best_overlap_entry = -1;
-                    predecessor_dependency_bitmap  = 3'b000;
-                    // Walk the accept-order queue and compare THIS instruction
-                    // against every still-live predecessor, newest first, so
-                    // predecessor_dependency_bitmap[i] is the dependency verdict against the
-                    // predecessor i positions back:
-                    //   predecessor_dependency_bitmap[0] = 1 -> depends on the immediately previous
-                    //   predecessor_dependency_bitmap[1] = 1 -> depends on the one before that
-                    //   predecessor_dependency_bitmap[2] = 1 -> depends on the oldest resident one
-                    // The queue was already updated above (entry_clear removals
-                    // plus this consumer's own push at the tail), so the
-                    // consumer is umma_accept_order_queue[$] and its predecessors are the
-                    // preceding elements in reverse order.
-                    for (int q_i = umma_accept_order_queue.size() - 2; q_i >= 0; q_i--) begin
-                        int unsigned back;
-                        back = (umma_accept_order_queue.size() - 2) - q_i;
-                        if (back > 2) break;
-                        e_i = umma_accept_order_queue[q_i];
-                        // the entry may have been reallocated to another
-                        // instruction already, or be releasing this cycle
-                        entry_is_live = umma_entry_cov[e_i].valid &&
-                                 (umma_entry_cov[e_i].common.opcode == OP_UMMA) &&
-                                 !((e_i == 0 && entry_0_clear) ||
-                                   (e_i == 1 && entry_1_clear) ||
-                                   (e_i == 2 && entry_2_clear));
-                        if (!entry_is_live) continue;
-                        pc_addr = umma_entry_cov[e_i].instr_info.d_mb_addr[15:0];
-                        pc_w    = (int'(umma_entry_cov[e_i].instr_info.n_size) + 1) << 3;
-                        // real intersection only; classify_range_overlap always
-                        // returns a class, it does not report "no overlap"
-                        if ((pc_addr <= (cc_addr + cc_w)) &&
-                            (cc_addr <= (pc_addr + pc_w))) begin
-                            overlap_class = classify_range_overlap(pc_addr, pc_w, cc_addr, cc_w);
-                            predecessor_dependency_bitmap[back] = 1'b1;
-                            // keep the nearest (largest back index path) and
-                            // strongest profile as the reported pair
-                            if ((best_overlap_class < 0) || (overlap_class < best_overlap_class)) begin
-                                best_overlap_class   = overlap_class;
-                                best_overlap_entry = e_i;
-                            end
-                        end
-                    end
-                    // Blocking on purpose: the covergroup is sampled in this
-                    // same time step, so a non-blocking update would be seen
-                    // as the previous value.
-                    umma_to_umma_instruction_overlap_class = best_overlap_class;
-                    blocking_instruction_entry_id    = best_overlap_entry;
-                    consumer_accumulate_enable      = cons_acc;
-                    // ---- the compared PAIR's attributes, assigned here so all
-                    // of them describe the SAME (producer, consumer) pair on the
-                    // SAME cycle: producer = the resident UMMA entry that
-                    // overlapped, consumer = the instruction accepted now. ----
-                    if (best_overlap_class >= 0) begin
-                        producer_wgcnt = umma_entry_cov[best_overlap_entry].common.wg_cnt;
-                        consumer_wgcnt = umma_instr_common_info_i.wg_cnt;
-                        producer_dmode     = umma_entry_cov[best_overlap_entry].dmode;
-                        consumer_dmode     = cdmode_i;
-                    end
-                    // FC-DEP-UU-04/07 instruction distance, directly from the
-                    // predecessor bitmap:
-                    //   3'b001        -> only the immediately previous one
-                    //   3'b010        -> only the one before that
-                    //   anything else -> other combinations (see the bins)
-                    instruction_distance_latched = predecessor_dependency_bitmap;
-                    // acc=0 on the consumer means it does not touch D, so the
-                    // pair is not a matrix-D RAW and nothing is sampled. That
-                    // is the only acc test needed: the producer side is moot.
-                    if ((best_overlap_class >= 0) && cons_acc) begin
-                        u_cg_dep_umma_to_umma_instr.sample();
-                    end
-                end
                 // ---- FC-DEP-AX: async (LDLSTMB/MBSHIFT) -> UMMA dependency ----
                 // Checked on the UMMA accept edge: at this instant the incoming
                 // UMMA is the consumer, and the oldest unfinished async
@@ -3900,7 +3846,7 @@ endgroup : cg_umma_uop_arbitration
 // # Section 2.10: covergroups - dependency (cov_dependency)
 // #############################################################################
 
-// UMMA -> UMMA matrix-D RAW (wb shift vector)
+// UMMA -> UMMA matrix-D RAW (WB vectors)
 covergroup cg_dep_umma_to_umma;
     option.per_instance = 1;
 
@@ -3910,13 +3856,8 @@ covergroup cg_dep_umma_to_umma;
     // containment profiles of the checkpoint (producer-in-consumer,
     // consumer-in-producer) are NOT reachable with equal-width windows:
     // equal widths can only be exact-same (same start) or partial-edge.
-    // They are kept as explicit bins but marked unreachable, and the
-    // sampling-side class -1 (no overlap) never reaches this coverpoint.
-    // 0=exact_same 1=producer_in_consumer 2=consumer_in_producer 3=partial
     cp_uop_column_overlap_profile : coverpoint umma_to_umma_column_overlap iff (umma_to_umma_column_overlap >= 0) {
         bins exact_same_range   = {0};
-        bins producer_contained = {1};   // unreachable: equal 8-col windows
-        bins consumer_contained = {2};   // unreachable: equal 8-col windows
         bins partial_overlap    = {3};
     }
     // Instruction-level counterpart lives in cg_dep_umma_to_umma_instr: it is
@@ -3956,22 +3897,12 @@ covergroup cg_dep_umma_to_umma;
         bins both      = {2};
     }
     cx_overlap_with_vector_domain : cross cp_uop_column_overlap_profile, cp_blocking_vector_domain;
-    // producer/consumer stream distance, expressed as the predecessor
-    // dependency bitmap of the current instruction:
-    //   bit0 = depends on the immediately previous instruction
-    //   bit1 = depends on the one two accepts back (one instruction between)
-    //   bit2 = depends on the oldest resident instruction
-    // 3'b001 -> adjacent only, 3'b010 -> one between only, and the combined
-    // patterns show a single instruction depending on several predecessors at
-    // once. Covers FC-DEP-UU-04 and, together with cp_uop_column_overlap_profile, UU-07.
+    // FC-DEP-UU-04/07: live predecessors when the stalled consumer was accepted.
+    // Bit 0 is the newest, bit 1 the next older. No overlap (00) is unbinned.
     cp_instruction_distance : coverpoint instruction_distance_bitmap {
-        bins adjacent_only   = {3'b001};
-        bins one_between_only= {3'b010};
-        bins oldest_only     = {3'b100};
-        bins prev_and_mid    = {3'b011};
-        bins prev_and_oldest = {3'b101};
-        bins mid_and_oldest  = {3'b110};
-        bins all_three       = {3'b111};
+        bins adjacent_only    = {2'b01};
+        bins one_between_only = {2'b10};
+        bins prev_and_mid     = {2'b11};
     }
     cx_overlap_with_instruction_distance : cross cp_uop_column_overlap_profile, cp_instruction_distance;
 endgroup : cg_dep_umma_to_umma
@@ -4962,45 +4893,36 @@ endgroup : cg_umma_ppu2peer_req
             end
             // ---- FC-DEP-UU-01/05/06/07: UMMA->UMMA D-RAW stall ----
             // Real event: the RTL wb-conflict check blocked the candidate uop.
-            // Classification: per in-flight wb entry, mirror the RTL compare
-            // (8-column window + lane/is_half) and keep the strongest class
-            // among overlapping entries. Skip unclassified stalls.
+            // Use the selected WB domains. Exact overlap takes priority over partial.
             if (ev_uu_wb_stall) begin
                 begin : uop_stall_observation
                     int           cls, best;
-                    logic [31:0]  cand_addr;
-                    logic         cand_half;
+                    logic [15:0] cand_col;
+                    logic        d_2x2, selected_vec;
                     logic         hit_v0, hit_v1;
                     best = -1;
                     hit_v0 = 1'b0;
                     hit_v1 = 1'b0;
-                    // which stream (local/remote) stalled: local takes priority
-                    // (a local stall is always a real D-RAW on this PPU)
-                    if (blk_local) begin
-                        cand_addr = uop_instr_local_d_mb_addr_flop;
-                        cand_half = uop_instr_local_is_half_flop;
-                    end
-                    else begin
-                        cand_addr = uop_instr_remote_d_mb_addr_flop;
-                        cand_half = uop_instr_remote_is_half_flop;
-                    end
+                    // Local retains priority on simultaneous stalls. D_2x2
+                    // checks one vector, with opposite mappings on the two streams.
+                    cand_col = blk_local ? uop_instr_local_d_mb_addr_flop[15:0] :
+                                           uop_instr_remote_d_mb_addr_flop[15:0];
+                    d_2x2 = blk_local ? uop_instr_local_d_2x2_flop :
+                                        uop_instr_remote_d_2x2_flop;
+                    selected_vec = blk_local ? ppu_id_rtl : ~ppu_id_rtl;
                     for (int e = 0; e < 3; e++) begin
-                        if (uop_wb_vld_0[e]) begin
+                        if (uop_wb_vld_0[e] && (!d_2x2 || !selected_vec)) begin
                             cls = classify_uop_writeback_entry_overlap(
-                                      uop_d_addr_vec_0[32*e +: 32],
-                                      uop_is_half_vec_0[e],
-                                      cand_addr, cand_half);
+                                      uop_d_addr_vec_0[32*e +: 16], cand_col);
                             if (cls >= 0) begin
                                 hit_v0 = 1'b1;
                                 if ((best < 0) || (cls < best))
                                     best = cls;
                             end
                         end
-                        if (uop_wb_vld_1[e]) begin
+                        if (uop_wb_vld_1[e] && (!d_2x2 || selected_vec)) begin
                             cls = classify_uop_writeback_entry_overlap(
-                                      uop_d_addr_vec_1[32*e +: 32],
-                                      uop_is_half_vec_1[e],
-                                      cand_addr, cand_half);
+                                      uop_d_addr_vec_1[32*e +: 16], cand_col);
                             if (cls >= 0) begin
                                 hit_v1 = 1'b1;
                                 if ((best < 0) || (cls < best))
@@ -5008,25 +4930,11 @@ endgroup : cg_umma_ppu2peer_req
                             end
                         end
                     end
-                    // Which wb vector(s) blocked the candidate. This is ALL the
-                    // RTL exposes at uop level: the vector holds d_mb_address /
-                    // is_half / valid only - no wgcnt and no dmode field.
-                    // vector_0 collects qppu0/1 uops, vector_1 collects qppu2/3
-                    // uops (gc_ppu_mma_uop_issue_ctrl.sv:4379-4381), and since
-                    // qppu0 runs 1wg while qppu1 runs 2wg (or vice versa), both
-                    // wgcnt domains share one vector. A hit on vector_1 therefore
-                    // does NOT imply a 2wg producer: the producer wgcnt is simply
-                    // not recoverable at this level. wgcnt pairing is a pure
-                    // INSTRUCTION-level dimension (cg_dep_umma_to_umma_instr);
-                    // this block only records the vector-domain fact.
+                    // Vector 0 serves QPPU0/1 and vector 1 serves QPPU2/3.
+                    // The vector index does not encode the producer WG count.
                     blocking_vector_domain = (hit_v0 && hit_v1) ? 2 :
                                         hit_v1            ? 1 : 0;
                     umma_to_umma_uop_overlap_class = best;
-                    // FC-DEP-UU-04/07: instruction distance of the most recent
-                    // instruction-level overlap pair, latched at accept time
-                    // (the uop stall happens many cycles later and cannot read
-                    // the accept-order queue state any more).
-                    instruction_distance_bitmap = instruction_distance_latched;
                     // The instruction-level overlap (umma_to_umma_instruction_overlap_class) and
                     // the dmode pair are computed on the umma_instr_valid edge
                     // from the entry shadow table (see uu_instr_lvl above), so
@@ -5407,12 +5315,10 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .fifo_top_is_mbshift_2wg(u_instr_issue_ctrl.u_umma_depchk.two_wg_fifo_top_is_mbshift),
     .ldlstmb_addr_1wg(ldlstmb_instr_bundle.g_ldlstmb.mb_addr[15:0]),
     .ldlstmb_addr_2wg(ldlstmb_instr_bundle.g_ldlstmb.mb_addr[15:0]),
-    .uop_d_addr_vec_0(u_uop_issue_ctrl.uop_instr_d_mb_addr_vector_0),
-    .uop_d_addr_vec_1(u_uop_issue_ctrl.uop_instr_d_mb_addr_vector_1),
+    .uop_d_addr_vec_0(u_uop_issue_ctrl.uop_instr_wb_d_mb_addr_vector_0),
+    .uop_d_addr_vec_1(u_uop_issue_ctrl.uop_instr_wb_d_mb_addr_vector_1),
     .uop_wb_vld_0(u_uop_issue_ctrl.uop_instr_wb_vector_valid_0),
     .uop_wb_vld_1(u_uop_issue_ctrl.uop_instr_wb_vector_valid_1),
-    .uop_is_half_vec_0(u_uop_issue_ctrl.uop_instr_wb_is_half_vector_0),
-    .uop_is_half_vec_1(u_uop_issue_ctrl.uop_instr_wb_is_half_vector_1),
     .uop_stall_uop_id_local(u_uop_issue_ctrl.d0_uop_instr_local_uop_id),
     .uop_stall_is_last_local(u_uop_issue_ctrl.d0_instr_0_local_is_top ?
                              u_uop_issue_ctrl.uop_instr_0_local_is_last :
@@ -5422,6 +5328,8 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
                               u_uop_issue_ctrl.uop_instr_0_remote_is_last :
                               u_uop_issue_ctrl.uop_instr_1_remote_is_last),
     .uop_instr_remote_wb_check_pass(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_wb_check_pass),
+    .d0_instr_0_entry_id(u_uop_issue_ctrl.d0_instr_0_entry_id),
+    .d0_instr_1_entry_id(u_uop_issue_ctrl.d0_instr_1_entry_id),
     .uop_instr_0_local_is_top(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_0_local_is_top),
     .uop_instr_1_local_is_top(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_1_local_is_top),
     .uop_instr_0_remote_is_top(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_0_remote_is_top),
@@ -5450,9 +5358,9 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .uop_instr_0_remote_fifo_empty(u_uop_issue_ctrl.uop_instr_0_remote_fifo_empty),
     .uop_instr_1_remote_fifo_empty(u_uop_issue_ctrl.uop_instr_1_remote_fifo_empty),
     .uop_instr_local_d_mb_addr_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_d_mb_addr_flop),
-    .uop_instr_local_is_half_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_is_half_flop),
+    .uop_instr_local_d_2x2_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_local_d_2x2_flop),
     .uop_instr_remote_d_mb_addr_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_d_mb_addr_flop),
-    .uop_instr_remote_is_half_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_is_half_flop),
+    .uop_instr_remote_d_2x2_flop(u_uop_issue_ctrl.u_uop_issue_check.uop_instr_remote_d_2x2_flop),
     // Checkpoint R107 (sfb_ppu_id_cp): ppu_id is directly readable inside
     // the dut_mma scope (confirmed: a ppu_id signal/interface member exists
     // at this hierarchy), so bind it straight through instead of tying low.
