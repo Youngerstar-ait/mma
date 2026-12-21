@@ -1216,7 +1216,14 @@ class pscBaseSeq extends pscDefaultSeq;
                             umma_tran.trans_type == umavPsd2ppumma;
                         }
                     })
-                    umma_tran.issue_gap_cycle = umma_tran.ppu_id ? m_plusargs.req_ppu1_mma_issue_gap_cycle[ii] : m_plusargs.req_ppu0_mma_issue_gap_cycle[ii];
+                    begin
+                        int issue_gap;
+                        issue_gap = umma_tran.ppu_id ? m_plusargs.req_ppu1_mma_issue_gap_cycle[ii] : m_plusargs.req_ppu0_mma_issue_gap_cycle[ii];
+                        if (m_plusargs.random_test_mode && issue_gap == -1 &&
+                            umma_tran.opcode inside {OPCODE_G_UMMA, OPCODE_G_TEMBAR, OPCODE_G_MBSHIFT, OPCODE_G_LDLSTMB})
+                            issue_gap = $urandom_range(3, 0);
+                        umma_tran.issue_gap_cycle = issue_gap;
+                    end
                     umma_tran.mma_pack();
                     `uvm_info(get_type_name(), $sformatf("Get umma tran %s", umma_tran.sprint()), UVM_LOW)
                     umma_info_q.push_back(umma_tran);

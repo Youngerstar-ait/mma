@@ -706,8 +706,7 @@ sub emit_test {
         $stall_resource = $1 if $line =~ /^src_req_stall_resource\s*=\s*(-?\d+)/;
     }
     # Latency policy: (1) an explicitly authored src_req_done_latency_cycles
-    # is preserved when it comes from a *_stall_latN_ test name (graded
-    # backpressure depth); (2) random tests with resource=-1 keep -1; (3)
+    # is preserved for graded latency and random backpressure tests; (2) random tests with resource=-1 keep -1; (3)
     # otherwise the historical fixed 20 for any active resource, 0 for none.
     my $authored_latency;
     for my $line (@$fields_ref) {
@@ -718,7 +717,8 @@ sub emit_test {
         ? -1
         : ($stall_resource > 0 ? 20 : 0);
     $policy_latency = $authored_latency
-        if defined($authored_latency) && $name =~ /_stall_lat\d+/;
+        if defined($authored_latency) &&
+           $name =~ /(?:_stall_lat\d+|^mma_ctrl_random_stress_backpressure_)/;
     my $latency_seen = 0;
     for my $line (@$fields_ref) {
         if ($line =~ /^src_req_done_latency_cycles\s*=/) {
@@ -6062,10 +6062,41 @@ sub emit_random_variants {
 # and jointly solve the instruction fields. Bus, PPU selection and BWG
 # allocation keep using the flow-test setup.
 sub random_umma_stream_lines {
-    return random_test_lines('', 1, [
-        "req0_opcode = -1",
-        map { "default_$_ = -1" } qw(wg_cnt qppu_id group_number mbar_addr wg_mask),
-    ]);
+    my ($resource, $arb) = @_;
+    my @profile = (
+        "ppu0_ls_vbase_seq = -1",
+        "ppu1_ls_vbase_seq = -1",
+        (map { "default_$_ = -1" } qw(wg_cnt qppu_id group_number mbar_addr wg_mask)),
+    );
+    return random_test_lines('', 1, ["req0_opcode = -1", @profile])
+        unless defined $resource;
+
+    # Reserve one request per group to exercise the selected resource.
+    # The other three slots use the regular MMA solver opcode set.
+    if ($resource eq 'LDLSTMB') {
+        push @profile, "req0_opcode = OPCODE_G_LDLSTMB";
+    } else {
+        push @profile, "req0_opcode = OPCODE_G_UMMA";
+        push @profile, "req0_aloc = 0", "req0_a_reuse = 0" if $resource eq 'A';
+        push @profile, "req0_b_reuse = 0" if $resource eq 'B' || $resource eq 'RemoteB';
+        push @profile, "req0_sp = 1", "req0_a_reuse = 0" if $resource eq 'Meta';
+        if ($resource eq 'SFA' || $resource eq 'SFB') {
+            push @profile, "req0_kind = 4", "req0_bs = 1", "req0_ws = 0",
+                           "req0_a_reuse = 0", "req0_b_reuse = 0";
+        }
+        if ($resource eq 'RemoteB') {
+            push @profile, "req0_wg_cnt = 1", "req0_ws = 0", "req0_sp = 0",
+                           "req0_kind = 0", "req0_m_size = 4";
+        }
+    }
+    push @profile, map { "req${_}_opcode = -1" } 1 .. 3;
+    push @profile, "src_req_stall_resource = $stall_res_val{$resource}",
+                   "src_req_done_latency_cycles = 40",
+                   "instr_gap_cycle = 0",
+                   "default_ppu0_mma_issue_gap_cycle = -1",
+                   "default_ppu1_mma_issue_gap_cycle = -1",
+                   "umma_arbiter_mode = $arb";
+    return random_test_lines('', 4, \@profile);
 }
 
 sub gen_random {
@@ -6216,24 +6247,11 @@ sub gen_random {
         }
     }
 
-    # ---- Random long-burst STRESS with real backpressure ----
-    # True stress profile: back-to-back random stream (instr_gap_cycle=0),
-    # a fixed per-resource stall hold, and every arbiter mode swept. The
-    # historical mbshift_stress_random kept src_req_stall_resource=-1 (no
-    # injected hold), so no per-resource backpressure was ever stressed.
+    # ---- Random long-burst stress with per-resource backpressure ----
     for my $res_name (@random_stall_res) {
-        my $res = $stall_res_val{$res_name};
         for my $arb (0 .. 3) {
-            my @profile = (random_request_profile('global', 16));
-            push @profile,
-                "src_req_stall_resource = $res",
-                "src_req_done_latency_cycles = 40",
-                "instr_gap_cycle = 0",
-                "umma_arbiter_mode = $arb";
             emit_random_variants("umma_random_stress_backpressure_${res_name}_arb${arb}_test",
-                                 'large', [
-                random_test_lines($random_long_fields{'long_4x1_mix'}, 16, \@profile),
-            ]);
+                                 'large', [random_umma_stream_lines($res_name, $arb)]);
         }
     }
 
