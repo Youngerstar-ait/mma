@@ -6058,6 +6058,16 @@ sub emit_random_variants {
     }
 }
 
+# Let the MMA transaction solver choose one of its four regular opcodes
+# and jointly solve the instruction fields. Bus, PPU selection and BWG
+# allocation keep using the flow-test setup.
+sub random_umma_stream_lines {
+    return random_test_lines('', 1, [
+        "req0_opcode = -1",
+        map { "default_$_ = -1" } qw(wg_cnt qppu_id group_number mbar_addr wg_mask),
+    ]);
+}
+
 sub gen_random {
     local $randomize_unspecified_inputs = 1;
     print_section_begin("random");
@@ -6119,10 +6129,10 @@ sub gen_random {
 
     for my $entry (@subfeature_tests) {
         my ($name, $fields) = @$entry;
-        my @profile = random_request_profile($name, 4);
-        emit_random_variants("umma_random_sub_${name}_test", 'normal', [
-            random_test_lines($fields, 4, \@profile, $name),
-        ]);
+        my @lines = $name eq 'isa_decode_wgcnt_input_path'
+            ? random_umma_stream_lines()
+            : random_test_lines($fields, 4, [random_request_profile($name, 4)], $name);
+        emit_random_variants("umma_random_sub_${name}_test", 'normal', \@lines);
     }
 
     # Feature random tests (11 entries)
@@ -6142,18 +6152,16 @@ sub gen_random {
 
     for my $entry (@feature_tests) {
         my ($name, $fields, $extra_ref) = @$entry;
-        my @profile = random_request_profile($name, 8);
-        push @profile, @$extra_ref if defined $extra_ref;
-        emit_random_variants("umma_random_feat_${name}_test", 'large', [
-            random_test_lines($fields, 8, \@profile, $name),
-        ]);
+        my @lines = ($name eq 'pipeline_full' || $name eq 'isa_decode_full')
+            ? random_umma_stream_lines()
+            : random_test_lines($fields, 8, [
+                random_request_profile($name, 8), @{$extra_ref // []},
+            ], $name);
+        emit_random_variants("umma_random_feat_${name}_test", 'large', \@lines);
     }
 
-    # Global random test (1 entry)
-    my $global_fields = 'opcode,wgcnt,mode,dmode,M,N,dtype,A_src,ws,sp,bs,bufferSel,keep_reuse,columnShift,dependency_relation,stall_point,release_pattern,src_req_done_latency_cycles,src_req_stall_resource';
-    my @global_profile = random_request_profile('global', 16);
     emit_random_variants("umma_random_global_test", 'large', [
-        random_test_lines($global_fields, 16, \@global_profile),
+        random_umma_stream_lines(),
     ]);
 
 
