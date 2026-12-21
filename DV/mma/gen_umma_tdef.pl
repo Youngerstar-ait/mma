@@ -294,6 +294,166 @@ sub extend_feature_stream {
 }
 
 
+# Cross SP/ALOC/ACC on modes supporting both dense and sparse.
+# Reserve the first 32 slots for N and the last 25 for the type sweep.
+sub sweep_umma_controls {
+    my ($name, $fields) = @_;
+    return unless $name =~ /^mma_ctrl_directed_mode_dtype_(s4x1f|s2x2f|d4x1f)_(\w+)_test$/;
+    my ($mode, $dt) = ($1, $2);
+    my $kind = $kind_val{$dt};
+    my $wg = $mode eq 'd4x1f' ? 1 : 0;
+    my $ws = $mode eq 's2x2f' ? 1 : 0;
+    die "Unsupported control sweep $name" if !defined($kind) || ($ws && $kind >= 4);
+    my $m = $kind >= 4 ? ($wg ? 2 : 1) : ($wg ? 8 : $ws ? 2 : 4);
+    my $bs = $kind >= 4 ? $kind - 3 : 0;
+    my (%r, $count);
+    for (@$fields) {
+        $count = $1 if /^req_num\s*=\s*(\d+)/;
+        $r{$1}{$2} = $3 if /^req(\d+)_(\w+)\s*=\s*(\S+)/;
+    }
+    die "Control and type sweeps overlap in $name" unless $count && $count >= 65;
+    my %expected = (opcode => 'OPCODE_G_UMMA', kind => $kind, wg_cnt => $wg,
+        ws => $ws, m_size => $m, bs => $bs, n_size => -1, sp => 0, aloc => 0, acc => 0);
+    for my $i (32 .. 39) {
+        for my $key (keys %expected) {
+            die "Unexpected $name req$i $key" unless defined $r{$i}{$key}
+                && $r{$i}{$key} eq $expected{$key};
+        }
+        # Keep N, sparse metadata and MB placement solver-controlled.
+        for my $key (qw(sp_sel mb_addr d_mb_addr meta_mb_addr sfa_mb_addr sfb_mb_addr)) {
+            die "Pinned $name req$i $key" if exists $r{$i}{$key} && $r{$i}{$key} ne '-1';
+        }
+    }
+    my %bit = (sp => 2, aloc => 1, acc => 0);
+    for (@$fields) {
+        next unless /^req(3[2-9])_(sp|aloc|acc)\s*=/;
+        my ($i, $key) = ($1, $2);
+        my $value = (($i - 32) >> $bit{$key}) & 1;
+        $_ = "req${i}_$key=$value";
+    }
+}
+
+sub umma_type_tuples {
+    my ($kind) = @_;
+    die "Unknown UMMA kind" unless defined $kind && $kind =~ /^[0-5]$/;
+    return ([2,2,1]) if $kind == 1;
+    return ([1,1,1]) if $kind == 5;
+    my @ab = $kind <= 2 ? (0, 1) : (0, 1, 3, 4, 5);
+    my @d = $kind == 0 ? (0, 1) : $kind == 2 ? (2) : (1);
+    my @cross;
+    for my $a (@ab) {
+        for my $b (@ab) {
+            push @cross, map { [$a, $b, $_] } @d;
+        }
+    }
+    return @cross;
+}
+
+# Reuse random-N slots after the control sweep. Each tuple visits both N
+# limits at both M endpoints. Use the four corners for the four NEG pairs.
+my %type_edge_overflow;
+sub pack_umma_type_edges {
+    my ($name, $fields) = @_;
+    return unless $name =~ /^mma_ctrl_directed_mode_dtype_(s1x4f|s2x2f|s4x1h|s4x1f|d2x2f|d4x1f)_(\w+)_test$/;
+    my ($mode, $dt) = (uc($1), $2);
+    my $kind = $kind_val{$dt};
+    $mode =~ s/X/x/;
+    my @types = umma_type_tuples($kind);
+    my $mx = $kind >= 4;
+    my $min2 = $kind == 2 ? 4 : 2;
+    # Each profile is [ws, sp, n_size (N/8), {a_neg,b_neg}].
+    # In 1WG MX there is only one legal M, so repeat N with reversed ACC.
+    my %profiles = (
+        S4x1H => [[0,1,1,0], [0,1,32,1]],
+        S4x1F => $mx
+            ? [[0,0,1,0], [0,0,32,1], [0,0,1,3], [0,0,32,2]]
+            : [[0,0,1,3], [0,0,32,2], [1,0,8,3], [1,0,32,2]],
+        S1x4F => [[1,0,8,0], [1,0,32,1]],
+        # Exercise the WS sub-buffer split and the sparse N ceiling.
+        S2x2F => [[1,0,16,0], [1,1,8,1], [1,1,16,2]],
+        D2x2F => [[0,0,$min2,0], [0,0,32,1]],
+        D4x1F => [[0,0,$min2,3], [0,0,32,2]],
+    );
+    my ($pos) = grep { $fields->[$_] =~ /^req_num\s*=/ } 0 .. $#$fields;
+    die "Missing count in $name" unless defined $pos && $fields->[$pos] =~ /^req_num\s*=\s*(\d+)$/;
+    my $i = $1;
+    my $controls = $mode =~ /^(S4x1F|S2x2F|D4x1F)$/;
+    my @free;
+    for (@$fields) {
+        next unless /^req(\d+)_n_size\s*=\s*-1$/;
+        next if $controls && $1 >= 32 && $1 <= 39;
+        push @free, $1;
+    }
+    # Finish one full type sweep before moving to the next corner.
+    my %replace;
+    my @packed;
+    for my $profile (@{$profiles{$mode}}) {
+        for my $tuple (@types) {
+            my ($a, $b, $d) = @$tuple;
+            my ($ws, $sp, $n, $neg) = @$profile;
+            die "Illegal WS profile in $name" if $ws && ($mx || ($sp && $n > 16));
+            # Keep transpose off for minimum N. The solver derives
+            # decompression and descriptor fields for the selected types.
+            my $p = resolve_dmode($mode, {
+                kind => $kind, a_type => $a, b_type => $b, d_type => $d,
+                ws => $ws, sp => $sp, bs => $mx ? $kind - 3 : 0,
+                n_size => $n, aloc => 0, acc => (($neg ^ $a ^ $b) & 1),
+                a_neg => ($neg >> 1), b_neg => ($neg & 1),
+                a_trans => 0, b_trans => 0, a_reuse => 0, b_reuse => 0,
+                max_shift => 0, mask_en => 0,
+            });
+            if (@free) {
+                my $slot = shift @free;
+                $replace{$slot} = 1;
+                push @packed, umma_fields($slot, $p);
+            } elsif (@types == 25) {
+                push @{$type_edge_overflow{$dt}}, $p;
+            } else {
+                push @packed, umma_fields($i++, $p);
+            }
+        }
+    }
+    $fields->[$pos] = "req_num = $i";
+    @$fields = grep { !(/^req(\d+)_/ && $replace{$1}) } @$fields;
+    push @$fields, @packed;
+}
+
+# Use the random-N tail of one dense mode per (WG, WS) for the type
+# cross. Keep the original fixed-N sweep and all specialized tests intact.
+sub sweep_umma_type_cross {
+    my ($name, $fields) = @_;
+    return unless $name =~ /^mma_ctrl_directed_mode_dtype_(s4x1f|s2x2f|d2x2f)_(f16|i8|f8f6f4|mxf8f6f4)_test$/;
+    my ($mode, $dt) = ($1, $2);
+    my $kind = $kind_val{$dt};
+    my @cross = umma_type_tuples($kind);
+    my (%r, $count);
+    for (@$fields) {
+        $count = $1 if /^req_num\s*=\s*(\d+)/;
+        $r{$1}{$2} = $3 if /^req(\d+)_(\w+)\s*=\s*(\S+)/;
+    }
+    die "Insufficient type sweep slots in $name" unless $count && $count >= @cross;
+    my $start = $count - @cross;
+    for my $i ($start .. $count - 1) {
+        my $p = $r{$i};
+        die "Unexpected type sweep template in $name req$i"
+            unless $p->{opcode} eq 'OPCODE_G_UMMA' && $p->{kind} == $kind
+                && $p->{wg_cnt} == ($mode eq 'd2x2f' ? 1 : 0)
+                && $p->{ws} == ($mode eq 's2x2f' ? 1 : 0)
+                && !$p->{sp} && !$p->{aloc} && $p->{n_size} == -1
+                && $p->{bs} == ($kind == 4 ? 1 : 0);
+        # Let c_umma_b_decompress, c_max_shift and transpose constraints
+        # solve the dependent fields with the new A/B types.
+        for my $key (qw(decompress max_shift a_trans b_trans)) {
+            die "Pinned $key in $name req$i" if exists $p->{$key} && $p->{$key} ne '-1';
+        }
+    }
+    @$fields = grep { !(/^req(\d+)_[abd]_type\s*=/ && $1 >= $start) } @$fields;
+    for my $i ($start .. $count - 1) {
+        my ($a, $b, $d) = @{$cross[$i - $start]};
+        push @$fields, "req${i}_a_type=$a", "req${i}_b_type=$b", "req${i}_d_type=$d";
+    }
+}
+
 # Only independent, single-UMMA directed templates with no named N target.
 # Dependency, N checkpoints and multi-instruction feature sequences retain N.
 sub sweep_independent_direct_n {
@@ -517,6 +677,9 @@ sub emit_test {
     if ($single_direct_template) {
         sweep_independent_direct_n($name, $fields_ref);
         vary_geometry_sp_bs($name, $fields_ref);
+        sweep_umma_type_cross($name, $fields_ref);
+        sweep_umma_controls($name, $fields_ref);
+        pack_umma_type_edges($name, $fields_ref);
     }
 
     # Capture the expanded body before applying the latency policy. Clones
@@ -2242,31 +2405,43 @@ emit_test(
     }
 
     # ---- ISA Decode: Kind x transpose cross sweep (TP_016b) ----
-    # Combine all kind x a_trans x b_trans combinations into one test
-    # with multiple instructions (6 kind 4 trans combos = 24 reqs).
+    # TP_016b: 62 (kind, B type, B transpose, sparse) tuples plus
+    # 10 dense off-diagonal transpose pairs for the original kind cross.
+    # Match A and B formats so both A transpose values occur per type.
     {
         my @kf;
         my $idx = 0;
+        my @formats = ([0,1], [2], [0,1], [0,1,3,4,5], [0,1,3,4,5], [1]);
         for my $dt (sort { $kind_val{$a} <=> $kind_val{$b} } keys %kind_val) {
-            for my $at (0, 1) {
-                for my $bt (0, 1) {
-                    my $p = resolve_dtype($dt, {});
-                    $p = resolve_dmode('S4x1F', $p);
-                    $p->{n_size}      = 4;
-                    $p->{aloc}        = 0;
-                    $p->{acc}         = 0;
-                    $p->{sp}          = 0;
-                    $p->{bs}          = 0;
-                    $p->{a_trans}     = $at;
-                    $p->{b_trans}     = $bt;
-                    $p->{qppu_id}     = ($idx % 4);
-                    $p->{group_number} = ($idx % 2);
-                    $p->{d_mb_addr}   = 256 + 64 * $idx;
-                    push @kf, umma_fields($idx, $p);
-                    $idx++;
+            my $k = $kind_val{$dt};
+            my $types = $formats[$k] or die "Unknown transpose kind $dt";
+            my @trans = $k == 5 ? (0) : (0,1);
+            for my $type (@$types) {
+                for my $sp (0,1) {
+                    for my $bt (@trans) {
+                        my @a_trans = ($bt);
+                        push @a_trans, 1 - $bt if !$sp && $type == $types->[0] && $k != 5;
+                        for my $at (@a_trans) {
+                            # S4x1F supports both SP values. N=32 satisfies
+                            # transpose alignment. Leave LS descriptors and
+                            # B decompression to the transaction constraints.
+                            my $p = resolve_dmode('S4x1F', resolve_dtype($dt, {
+                                n_size => 4, sp => $sp, aloc => 0, acc => 0,
+                                bs => $k >= 4 ? $k - 3 : 0,
+                                a_type => $type, b_type => $type,
+                                d_type => $k == 0 ? 0 : $k == 2 ? 2 : 1,
+                                a_trans => $at, b_trans => $bt,
+                                a_reuse => 0, b_reuse => 0,
+                                qppu_id => $idx % 4, group_number => $idx % 2,
+                                d_mb_addr => (256 + 64 * $idx) % 512,
+                            }));
+                            push @kf, umma_fields($idx++, $p);
+                        }
+                    }
                 }
             }
         }
+        die "Unexpected TP_016b request count $idx" unless $idx == 72;
         emit_test("umma_directed_kind_trans_cross_test", undef, [
             "req_num = $idx", @kf,
         ], "directed");
@@ -3273,6 +3448,45 @@ emit_test(
         }
     }
 
+    # WB history shifts on E4 group updates, not elapsed clocks.
+    # Use minimum N and distinct filler columns to target slots 2/1/0
+    # and eviction. Confirm actual distance at uop_wb_vector_update_valid.
+    for my $wg (0, 1) {
+        my $label = $wg ? '2wg' : '1wg';
+        my $dm = $wg ? 'D2x2F' : 'S4x1F';
+        my (@wb, $idx, $pair);
+        $idx = $pair = 0;
+        for my $acc (0, 1) {
+            for my $distance (1 .. 4) {
+                # Same-column half-mode controls isolate the lane bypass.
+                for my $profile (0, -7, 7, -8, 8, 'half_same', 'half_other') {
+                    my $half = $profile =~ /^half_/;
+                    my $mode = $half ? ($wg ? 'D4x1H' : 'S4x1H') : $dm;
+                    my $delta = $half ? 0 : $profile;
+                    # Rotate bases so preceding pairs cannot alias the probe.
+                    my $base = 64 + 64 * ($pair++ % 4);
+                    for my $j (0 .. $distance) {
+                        my $probe = $j == $distance;
+                        my $col = $probe ? $base + $delta :
+                                  $j == 0 ? $base : 352 + 32 * $j;
+                        my $lane = ($probe && $profile eq 'half_other') ? (16 << 16) : 0;
+                        push @wb, umma_fields($idx++, resolve_dmode($mode, {
+                            n_size => $wg + 1, sp => ($half ? 1 : 0), bs => 0, aloc => 0,
+                            acc => ($probe ? $acc : 0), d_mb_addr => ($lane | $col),
+                            ($half ? (meta_mb_addr => ($lane | 16), sp_sel => 0) : ()),
+                            qppu_id => 0, group_number => 0, mask_en => 0,
+                            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+                        }));
+                    }
+                }
+            }
+        }
+        emit_test("umma_directed_uop_wb_acc_distance_${label}_test", undef, [
+            "req_num = $idx", "instr_gap_cycle = 0",
+            "src_req_done_latency_cycles = 0", @wb,
+        ], "directed");
+    }
+
     # ---- UOP issue gate (TP_039) ----
     for my $dm ('S1x4F', 'S2x2F', 'S4x1H', 'S4x1F', 'D2x2F', 'D4x1H', 'D4x1F') {
         my $dm_lc = lc($dm);
@@ -3419,15 +3633,25 @@ emit_test(
         my $al = $aloc == 0 ? "ls" : "mb";
 
         # ---- UMMA Source Read: A/Meta/SFA reuse (TP_032) ----
-        # keep+reuse hit
+        # Retain the five-request bursts. Seed each A set with a real
+        # read, then keep the full A reuse key and metadata stable.
+        my @hit;
+        for my $burst (0 .. 12) {
+            my $sp = $burst % 2;
+            my $dm = ($burst % 4 < 2) ? 'S4x1F' : 'D4x1F';
+            for my $j (0 .. 4) {
+                my $i = 5 * $burst + $j;
+                push @hit, umma_fields($i, resolve_dmode($dm, {
+                    n_size => 4, aloc => $aloc, acc => 0, sp => $sp, bs => 0,
+                    qppu_id => 0, group_number => 0, a_trans => 0,
+                    a_keep => 1, a_reuse => ($j ? 1 : 0), a_ls_desc => 32,
+                    b_keep => 0, b_reuse => 0, sp_sel => 0,
+                    meta_mb_addr => 128, d_mb_addr => 256 + 32 * $j,
+                }));
+            }
+        }
         emit_test("umma_directed_${al}_a_reuse_hit_test", undef, [
-            "req_num = 5",
-            umma_fields(0, resolve_dmode('S4x1F', { n_size => 4, aloc => $aloc, acc => 0, sp => 0, bs => 0, a_keep => 1 })),
-            umma_fields(1, resolve_dmode('S4x1F', { n_size => 4, aloc => $aloc, acc => 0, sp => 0, bs => 0, a_keep => 1, a_reuse => 1 })),
-            umma_fields(2, resolve_dmode('S4x1F', { n_size => 4, aloc => $aloc, acc => 0, sp => 0, bs => 0, a_keep => 1, a_reuse => 1 })),
-            umma_fields(3, resolve_dmode('S4x1F', { n_size => 4, aloc => $aloc, acc => 0, sp => 0, bs => 0, a_keep => 1, a_reuse => 1 })),
-            umma_fields(4, resolve_dmode('S4x1F', { n_size => 4, aloc => $aloc, acc => 0, sp => 0, bs => 0, a_keep => 1, a_reuse => 1 })),
-            "src_req_done_latency_cycles = 0",
+            "req_num = 65", @hit, "src_req_done_latency_cycles = 0",
         ], "directed");
         # keep+reuse miss (different dmode)
         emit_test("umma_directed_${al}_a_reuse_miss_dmode_test", undef, [
@@ -4012,6 +4236,16 @@ emit_test(
                 }))),
             ], "directed");
         }
+    }
+
+    # Keep the large format crosses separately selectable in regressions.
+    for my $dt (sort keys %type_edge_overflow) {
+        my $rows = delete $type_edge_overflow{$dt};
+        my @f = ("req_num = " . scalar(@$rows));
+        for my $i (0 .. $#$rows) {
+            push @f, umma_fields($i, $rows->[$i]);
+        }
+        emit_test("umma_directed_type_edges_${dt}_test", undef, \@f, "directed");
     }
 
     # ---- Completion sweep: WS keep/reuse and buffer selection ----
