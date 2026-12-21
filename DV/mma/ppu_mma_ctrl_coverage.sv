@@ -126,6 +126,8 @@ module ppu_mma_ctrl_coverage(
     input b1_reuse_hit,
     input b2_reuse_hit,
     input b3_reuse_hit,
+    input b_d0_valid,
+    input [1:0] b_d0_entry_id,
     input b_wr_push,
     input [6:0] b_wr_addr,
     // Sub-buffer wrap observation, taken from the RTL's own per-lane physical
@@ -475,7 +477,6 @@ module ppu_mma_ctrl_coverage(
         // accept-cycle RTL reuse state, latched the same beat as the decode
         logic         a_reuse_hit;
         logic         a_set_id;
-        logic [3:0]   b_reuse_hits;
         logic [7:0]   b_keep_clear;
         logic         normal_start_valid;
         logic [6:0]   normal_start_addr;
@@ -494,6 +495,32 @@ module ppu_mma_ctrl_coverage(
         logic         sfb_first_uop_seen;
     } umma_entry_cov_t;
     umma_entry_cov_t umma_entry_cov[3];
+    inst_dec_t b_d0_instr_info;
+    inst_common_t b_d0_common;
+    logic [2:0] b_d0_dmode;
+    logic b_d0_a_reuse_hit, b_d0_entry_ok, b_d0_entry_live, b_d0_reuse_hit;
+    always_comb begin
+        b_d0_instr_info = '0; b_d0_common = '0; b_d0_dmode = '0;
+        b_d0_a_reuse_hit = 1'b0; b_d0_entry_ok = 1'b0;
+        b_d0_entry_live = 1'b0; b_d0_reuse_hit = 1'bx;
+        if ((b_d0_valid === 1'b1) && !$isunknown(b_d0_entry_id) &&
+            !$isunknown(b_instr_p_buf_sel) && (b_d0_entry_id < 2'd3) &&
+            (umma_entry_cov[b_d0_entry_id].valid === 1'b1)) begin
+            b_d0_instr_info = umma_entry_cov[b_d0_entry_id].instr_info;
+            b_d0_common = umma_entry_cov[b_d0_entry_id].common;
+            b_d0_dmode = umma_entry_cov[b_d0_entry_id].dmode;
+            b_d0_a_reuse_hit = umma_entry_cov[b_d0_entry_id].a_reuse_hit;
+            b_d0_entry_ok = 1'b1;
+            case (b_d0_entry_id)
+                2'd0: b_d0_entry_live = !entry_0_clear;
+                2'd1: b_d0_entry_live = !entry_1_clear;
+                2'd2: b_d0_entry_live = !entry_2_clear;
+                default: b_d0_entry_live = 1'b0;
+            endcase
+            if (!$isunknown({b0_reuse_hit,b1_reuse_hit,b2_reuse_hit,b3_reuse_hit}))
+                b_d0_reuse_hit = b_chain_reuse_hits[b_instr_p_buf_sel];
+        end
+    end
 
     // R106: D1 probes exclude dummy UOPs. Match each stream to its own entry.
     wire [2:0] local_sfb_first, remote_sfb_first;
@@ -558,15 +585,15 @@ module ppu_mma_ctrl_coverage(
     //   bit6 wg_cnt_change      - not an RTL clear term (tied 0)
     //   bit7 sparse_change      - RTL term, ws-gated
     assign b_clear_conditions = {
-        (umma_instr_bundle_i.g_umma.ws === 1'b1) &&
-            (b_chain_prev_instr.sp != umma_instr_bundle_i.g_umma.sp),   // bit7 sparse
+        (b_d0_instr_info.ws === 1'b1) &&
+            (b_chain_prev_instr.sp != b_d0_instr_info.sp),              // bit7 sparse
         1'b0,                                                          // bit6
         1'b0,                                                          // bit5
         1'b0,                                                          // bit4
         1'b0,                                                          // bit3
-        (b_chain_prev_dmode != dmode_rtl),                             // bit2 dmode
-        (umma_instr_bundle_i.g_umma.ws === 1'b1) &&
-            (b_chain_prev_instr.n_size != umma_instr_bundle_i.g_umma.n_size), // bit1 n_size
+        (b_chain_prev_dmode != b_d0_dmode),                             // bit2 dmode
+        (b_d0_instr_info.ws === 1'b1) &&
+            (b_chain_prev_instr.n_size != b_d0_instr_info.n_size),       // bit1 n_size
         1'b0                                                           // bit0
     };
 
@@ -585,12 +612,11 @@ module ppu_mma_ctrl_coverage(
     // The hit must be read with the same PHYSICAL index the RTL used.
     always_comb begin
         b_instr_chain_match = 1'b0;
-        if ((b_chain_prev_valid === 1'b1) &&
-            !$isunknown({b_instr_p_buf_sel,
-                         umma_instr_bundle_i.g_umma.b_reuse}) &&
+        if ((b_d0_entry_ok === 1'b1) && (b_chain_prev_valid === 1'b1) &&
+            !$isunknown({b_instr_p_buf_sel,b_d0_instr_info.b_reuse}) &&
             !$isunknown(b_chain_reuse_hits)) begin
             b_instr_chain_match =
-                (umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
+                (b_d0_instr_info.b_reuse === 1'b1) &&
                 (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b1);
         end
     end
@@ -604,12 +630,11 @@ module ppu_mma_ctrl_coverage(
     // ws=1, 1WG), so they are not re-tested here.
     always_comb begin
         b_buf_switch_reuse_match = 1'b0;
-        if ((b_chain_prev_valid === 1'b1) &&
-            !$isunknown({b_chain_prev_p_buf_sel, b_instr_p_buf_sel,
-                         umma_instr_bundle_i.g_umma.b_reuse}) &&
+        if ((b_d0_entry_ok === 1'b1) && (b_chain_prev_valid === 1'b1) &&
+            !$isunknown({b_chain_prev_p_buf_sel,b_instr_p_buf_sel,b_d0_instr_info.b_reuse}) &&
             !$isunknown(b_chain_reuse_hits)) begin
             b_buf_switch_reuse_match =
-                (umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
+                (b_d0_instr_info.b_reuse === 1'b1) &&
                 (b_chain_prev_p_buf_sel != b_instr_p_buf_sel) &&
                 (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b1);
         end
@@ -1038,12 +1063,6 @@ module ppu_mma_ctrl_coverage(
     always @(posedge clk) begin
         if (!reset_) begin
             prev_valid <= 1'b0;
-            b_chain_prev_instr <= '0;
-            b_chain_prev_valid <= 1'b0;
-            b_chain_prev_wg_cnt <= 1'b0;
-            b_chain_prev_dmode <= '0;
-            b_chain_prev_p_buf_sel <= '0;
-            b_instr_chain_len <= '0;
             a_reuse_chain_len    <= 0;
             meta_reuse_chain_len <= 0;
             sfa_reuse_chain_len  <= 0;
@@ -1142,18 +1161,7 @@ module ppu_mma_ctrl_coverage(
                 inst_dec.mask_data   <= umma_instr_bundle_i.g_umma.mask_data[127:0];
                 umma_accept_entry_id_q <= entry_id_nxt;
 
-                // A keep starts a chain; each matching adjacent reuse extends it.
-                if (b_instr_chain_match)
-                    b_instr_chain_len <= b_instr_chain_len + 1'b1;
-                else if (umma_instr_bundle_i.g_umma.b_keep === 1'b1)
-                    b_instr_chain_len <= 64'd1;
-                else
-                    b_instr_chain_len <= 64'd0;
-                b_chain_prev_instr  <= make_umma_instr_info(umma_instr_bundle_i.g_umma);
-                b_chain_prev_wg_cnt <= umma_instr_common_info_i.wg_cnt;
-                b_chain_prev_dmode  <= dmode_rtl;
-                b_chain_prev_p_buf_sel <= b_instr_p_buf_sel;
-                b_chain_prev_valid  <= 1'b1;
+                // B chain state advances on the owner-aligned D0 event.
             end
             // Capture each path's first write address for this instruction.
             if ((ppu2l1lstx_rd_b_req_wr_valid === 1'b1) &&
@@ -1213,8 +1221,6 @@ module ppu_mma_ctrl_coverage(
                 umma_entry_cov[entry_id_nxt].sfb_first_uop_seen <= 1'b0;
                 umma_entry_cov[entry_id_nxt].a_reuse_hit  <= a_reuse_hit_rtl;
                 umma_entry_cov[entry_id_nxt].a_set_id     <= a_set_id_rtl;
-                umma_entry_cov[entry_id_nxt].b_reuse_hits <= {b3_reuse_hit, b2_reuse_hit,
-                                                              b1_reuse_hit, b0_reuse_hit};
                 umma_entry_cov[entry_id_nxt].b_keep_clear <= b_keep_clear;
                 umma_entry_cov[entry_id_nxt].normal_start_valid <= 1'b0;
                 umma_entry_cov[entry_id_nxt].shift_start_valid  <= 1'b0;
@@ -3151,7 +3157,7 @@ endgroup : cg_b_subbuf_wrap
 // Sample before b_instr_chain_len is updated by the current instruction.
 covergroup cg_umma_b_instr_reuse_chain;
     option.per_instance = 1;
-    cp_dmode : coverpoint dmode_rtl {
+    cp_dmode : coverpoint b_d0_dmode {
         bins s1x4f = {DMODE_S1X4F};
         bins s2x2f = {DMODE_S2X2F};
         bins s4x1h = {DMODE_S4X1H};
@@ -3160,7 +3166,7 @@ covergroup cg_umma_b_instr_reuse_chain;
         ignore_bins d_modes = {DMODE_D2X2F, DMODE_D4X1H, DMODE_D4X1F};
     }
     // This is the instruction's logical b_buf_sel, not physical mapping.
-    cp_b_buf_sel : coverpoint umma_instr_bundle_i.g_umma.b_buf_sel {
+    cp_b_buf_sel : coverpoint b_d0_instr_info.b_buf_sel {
         bins b0 = {2'd0};
         bins b1 = {2'd1};
         bins b2 = {2'd2};
@@ -3181,7 +3187,7 @@ covergroup cg_b_reuse_hit_chain;
     option.per_instance = 1;
     // Current instruction's logical buffer ID; chain matching requires
     // this ID to remain unchanged between adjacent instructions.
-    cp_b_buf_sel : coverpoint umma_instr_bundle_i.g_umma.b_buf_sel {
+    cp_b_buf_sel : coverpoint b_d0_instr_info.b_buf_sel {
         bins b0 = {2'd0};
         bins b1 = {2'd1};
         bins b2 = {2'd2};
@@ -3194,7 +3200,7 @@ covergroup cg_b_reuse_hit_chain;
     }
     // 1WG only: a reuse hit requires B reuse, which requires ws=1 (DESIGN-B0819),
     // and ws=1 is 1WG-only in every d-mode (ISA-T019).
-    cp_wg_cnt : coverpoint umma_instr_common_info_i.wg_cnt {
+    cp_wg_cnt : coverpoint b_d0_common.wg_cnt {
         bins wg_1 = {1'b0};
         ignore_bins wg_2 = {1'b1};
     }
@@ -3210,7 +3216,7 @@ endgroup : cg_b_reuse_hit_chain
 // number of reuses when this instruction extends the chain.
 covergroup cg_b_maxshift_reuse;
     option.per_instance = 1;
-    cp_max_shift : coverpoint umma_instr_bundle_i.g_umma.max_shift {
+    cp_max_shift : coverpoint b_d0_instr_info.max_shift {
         bins ms_0  = {2'd0};
         bins ms_8  = {2'd1};
         bins ms_16 = {2'd2};
@@ -3473,7 +3479,7 @@ covergroup cg_b_dmode_transition;
         bins d4x1h = {DMODE_D4X1H};
         bins d4x1f = {DMODE_D4X1F};
     }
-    cp_curr_dmode : coverpoint dmode_rtl {
+    cp_curr_dmode : coverpoint b_d0_dmode {
         bins s1x4f = {DMODE_S1X4F};
         bins s2x2f = {DMODE_S2X2F};
         bins s4x1h = {DMODE_S4X1H};
@@ -3482,7 +3488,7 @@ covergroup cg_b_dmode_transition;
         bins d4x1h = {DMODE_D4X1H};
         bins d4x1f = {DMODE_D4X1F};
     }
-    cp_buf_sel : coverpoint umma_instr_bundle_i.g_umma.b_buf_sel {
+    cp_buf_sel : coverpoint b_d0_instr_info.b_buf_sel {
         bins b0 = {2'd0}; bins b1 = {2'd1};
         bins b2 = {2'd2}; bins b3 = {2'd3};
     }
@@ -3505,7 +3511,7 @@ endgroup : cg_b_dmode_transition
 // Sample only when at least one such instruction preceded the reuse hit.
 covergroup cg_b_reuse_distance;
     option.per_instance = 1;
-    cp_b_buf_sel : coverpoint umma_instr_bundle_i.g_umma.b_buf_sel {
+    cp_b_buf_sel : coverpoint b_d0_instr_info.b_buf_sel {
         bins b0 = {2'd0};
         bins b1 = {2'd1};
         bins b2 = {2'd2};
@@ -3521,7 +3527,7 @@ covergroup cg_b_reuse_distance;
     // 1WG-only in every d-mode (ISA-T019). A 2WG reuse hit is therefore
     // unreachable, so wg_2 is ignored rather than left as a hole. The other
     // 2WG logical-buffer bins are unreachable for the same reason.
-    cp_wg_cnt : coverpoint umma_instr_common_info_i.wg_cnt {
+    cp_wg_cnt : coverpoint b_d0_common.wg_cnt {
         bins wg_1 = {1'b0};
         ignore_bins wg_2 = {1'b1};
     }
@@ -3537,19 +3543,19 @@ covergroup cg_umma_b_keep_reuse;
 
     // {b_keep, b_reuse} x b_buf_sel (01 excluded: reuse without keep not
     // a meaningful request per plan)
-    cp_b_keep_reuse_mode : coverpoint {inst_dec.b_keep, inst_dec.b_reuse} {
+    cp_b_keep_reuse_mode : coverpoint {b_d0_instr_info.b_keep, b_d0_instr_info.b_reuse} {
         bins normal   = {2'b00};
         bins keep     = {2'b10};
         bins keep_rsu = {2'b11};
         ignore_bins reuse_only = {2'b01};
     }
-    cp_b_buf_sel : coverpoint inst_dec.b_buf_sel {
+    cp_b_buf_sel : coverpoint b_d0_instr_info.b_buf_sel {
         bins b0 = {2'd0};
         bins b1 = {2'd1};
         bins b2 = {2'd2};
         bins b3 = {2'd3};
     }
-    cp_b_wg_cnt : coverpoint inst_common.wg_cnt {
+    cp_b_wg_cnt : coverpoint b_d0_common.wg_cnt {
         bins wg_1 = {1'b0};
         bins wg_2 = {1'b1};
     }
@@ -3561,7 +3567,7 @@ covergroup cg_umma_b_keep_reuse;
     }
     // B reuse outcome per sub-buffer (RTL d0_bN_reuse_hit ground truth;
     // sampled only when b_reuse=1 and the selected buffer's hit matters)
-    cp_b_reuse_result : coverpoint b_reuse_hit_bitmap[inst_dec.b_buf_sel] iff (inst_dec.b_reuse) {
+    cp_b_reuse_result : coverpoint b_d0_reuse_hit iff (b_d0_instr_info.b_reuse) {
         bins reuse_hit  = {1'b1};
         bins reuse_miss = {1'b0};
     }
@@ -3581,15 +3587,15 @@ endgroup : cg_umma_b_keep_reuse
 covergroup cg_umma_ab_reuse;
     option.per_instance = 1;
     cp_ab_reuse_result : coverpoint {
-        a_reuse_hit_rtl,
-        b_chain_reuse_hits[b_instr_p_buf_sel]
+        b_d0_a_reuse_hit,
+        b_d0_reuse_hit
     } {
         bins both_hit     = {2'b11};
         bins both_miss    = {2'b00};
         bins a_hit_b_miss = {2'b10};
         bins a_miss_b_hit = {2'b01};
     }
-    cp_prev_entry_live : coverpoint ab_prev_entry_live {
+    cp_prev_entry_live : coverpoint b_d0_entry_live {
         bins no_live_prev = {1'b0};
         bins live_prev    = {1'b1};
     }
@@ -4455,28 +4461,48 @@ endgroup : cg_umma_ppu2peer_req
         end
     end
 
-    // Track every configured logical b_buf_sel from first reuse hit up to,
-    // but excluding, a reuse miss. Sample prior history on the miss cycle.
+    // B chain predecessor follows actual B-controller D0 decision order.
+    always @(posedge clk) begin
+        if (!reset_) begin
+            b_chain_prev_instr <= '0;
+            b_chain_prev_valid <= 1'b0;
+            b_chain_prev_wg_cnt <= 1'b0;
+            b_chain_prev_dmode <= '0;
+            b_chain_prev_p_buf_sel <= '0;
+            b_instr_chain_len <= '0;
+        end else if (b_d0_entry_ok) begin
+            if (b_instr_chain_match)
+                b_instr_chain_len <= b_instr_chain_len + 1'b1;
+            else if (b_d0_instr_info.b_keep === 1'b1)
+                b_instr_chain_len <= 64'd1;
+            else
+                b_instr_chain_len <= 64'd0;
+            b_chain_prev_instr <= b_d0_instr_info;
+            b_chain_prev_wg_cnt <= b_d0_common.wg_cnt;
+            b_chain_prev_dmode <= b_d0_dmode;
+            b_chain_prev_p_buf_sel <= b_instr_p_buf_sel;
+            b_chain_prev_valid <= 1'b1;
+        end
+    end
+
     always @(posedge clk) begin
         if (!reset_) begin
             b_reuse_tracking <= 1'b0;
             b_reuse_seen_bufs <= '0;
-        end else if (umma_instr_valid_i === 1'b1) begin
-            if ($isunknown({umma_instr_bundle_i.g_umma.b_buf_sel,
-                            umma_instr_bundle_i.g_umma.b_reuse})) begin
-                // Do not carry ambiguous instruction history forward.
+        end else if (b_d0_entry_ok) begin
+            if ($isunknown({b_d0_instr_info.b_buf_sel,b_d0_instr_info.b_reuse,b_instr_p_buf_sel})) begin
                 b_reuse_tracking <= 1'b0;
                 b_reuse_seen_bufs <= '0;
-            end else if (umma_instr_bundle_i.g_umma.b_reuse === 1'b1 &&
+            end else if ((b_d0_instr_info.b_reuse === 1'b1) &&
                          $isunknown(b_chain_reuse_hits[b_instr_p_buf_sel])) begin
                 b_reuse_tracking <= 1'b0;
                 b_reuse_seen_bufs <= '0;
-            end else if ((umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
+            end else if ((b_d0_instr_info.b_reuse === 1'b1) &&
                          (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b0)) begin
                 b_reuse_tracking <= 1'b0;
                 b_reuse_seen_bufs <= '0;
             end else if (b_reuse_tracking ||
-                         ((umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
+                         ((b_d0_instr_info.b_reuse === 1'b1) &&
                           (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b1))) begin
                 b_reuse_tracking <= 1'b1;
                 b_reuse_seen_bufs[b_instr_p_buf_sel] <= 1'b1;
@@ -4493,7 +4519,7 @@ endgroup : cg_umma_ppu2peer_req
     always @(posedge clk) begin
         if (!reset_) begin
             // nothing to reset beyond the shared history above
-        end else if ((umma_instr_valid_i === 1'b1) &&
+        end else if ((b_d0_entry_ok === 1'b1) &&
                      (b_chain_prev_valid === 1'b1) &&
                      (b_keep_clear !== 8'b0)) begin
             u_cg_b_keep_clear_conditions.sample();
@@ -4513,21 +4539,21 @@ endgroup : cg_umma_ppu2peer_req
         if (!reset_) begin
             b_other_buf_count_valid <= '0;
             for (int b = 0; b < 4; b++) b_other_buf_count[b] <= '0;
-        end else if (umma_instr_valid_i === 1'b1) begin
+        end else if (b_d0_entry_ok) begin
             if (!$isunknown(b_instr_p_buf_sel) &&
-                (umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
+                (b_d0_instr_info.b_reuse === 1'b1) &&
                 (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b1) &&
                 (b_other_buf_count_valid[b_instr_p_buf_sel] === 1'b1) &&
                 (b_other_buf_count[b_instr_p_buf_sel] != 0))
                 u_cg_b_reuse_distance.sample();
 
             if ($isunknown({b_instr_p_buf_sel,
-                            umma_instr_bundle_i.g_umma.b_keep, b_keep_clear})) begin
+                            b_d0_instr_info.b_keep, b_keep_clear})) begin
                 b_other_buf_count_valid <= '0;
                 for (int b = 0; b < 4; b++) b_other_buf_count[b] <= '0;
             end else begin
                 for (int b = 0; b < 4; b++) begin
-                    if ((umma_instr_bundle_i.g_umma.b_keep === 1'b1) &&
+                    if ((b_d0_instr_info.b_keep === 1'b1) &&
                         (b_instr_p_buf_sel == b)) begin
                         b_other_buf_count_valid[b] <= 1'b1;
                         b_other_buf_count[b] <= 0;
@@ -4547,19 +4573,19 @@ endgroup : cg_umma_ppu2peer_req
     // (events are one-cycle pulses; groups sample on the cycle they fire)
     always @(posedge clk) begin
         if (reset_) begin
-            if ((umma_instr_valid_i === 1'b1) && b_instr_chain_match) begin
+            if (b_d0_entry_ok === 1'b1)
+                u_cg_umma_b_keep_reuse.sample();
+            if ((b_d0_entry_ok === 1'b1) && b_instr_chain_match) begin
                 u_cg_umma_b_instr_reuse_chain.sample();
                 u_cg_b_reuse_hit_chain.sample();
             end
             // Count instruction reuse on raw valid; do not treat an RTL hit
             // that fails the monitor's chain comparison as zero reuses.
-            if ((umma_instr_valid_i === 1'b1) &&
-                (umma_instr_common_info_i.wg_cnt === 1'b0) &&
-                (umma_instr_bundle_i.g_umma.ws === 1'b1) &&
-                !$isunknown({umma_instr_bundle_i.g_umma.max_shift,
-                             umma_instr_bundle_i.g_umma.b_buf_sel,
-                             umma_instr_bundle_i.g_umma.b_reuse}) &&
-                ((umma_instr_bundle_i.g_umma.b_reuse === 1'b0) ||
+            if ((b_d0_entry_ok === 1'b1) &&
+                (b_d0_common.wg_cnt === 1'b0) &&
+                (b_d0_instr_info.ws === 1'b1) &&
+                !$isunknown({b_d0_instr_info.max_shift,b_d0_instr_info.b_buf_sel,b_d0_instr_info.b_reuse}) &&
+                ((b_d0_instr_info.b_reuse === 1'b0) ||
                  b_instr_chain_match ||
                  (b_chain_reuse_hits[b_instr_p_buf_sel] === 1'b0)))
                 u_cg_b_maxshift_reuse.sample();
@@ -4567,20 +4593,19 @@ endgroup : cg_umma_ppu2peer_req
             // No reuse-hit, keep, or dmode-transition qualification.
             if (umma_instr_valid_i === 1'b1)
                 u_cg_b_dmode_buf_sel.sample();
-            if ((umma_instr_valid_i === 1'b1) && b_buf_switch_reuse_match)
+            if ((b_d0_entry_ok === 1'b1) && b_buf_switch_reuse_match)
                 u_cg_b_buf_switch_reuse.sample();
             // Every valid dual-reuse instruction, using same-cycle RTL hits.
-            if ((umma_instr_valid_i === 1'b1) &&
-                (umma_instr_bundle_i.g_umma.a_reuse === 1'b1) &&
-                (umma_instr_bundle_i.g_umma.b_reuse === 1'b1) &&
-                !$isunknown(umma_instr_bundle_i.g_umma.b_buf_sel))
+            if ((b_d0_entry_ok === 1'b1) &&
+                (b_d0_instr_info.a_reuse === 1'b1) &&
+                (b_d0_instr_info.b_reuse === 1'b1) &&
+                !$isunknown(b_d0_instr_info.b_buf_sel))
                 u_cg_umma_ab_reuse.sample();
             // Covers dmode transitions only, not last-column/head restart.
-            if ((umma_instr_valid_i === 1'b1) &&
+            if ((b_d0_entry_ok === 1'b1) &&
                 (b_chain_prev_valid === 1'b1) &&
-                !$isunknown({b_chain_prev_dmode, dmode_rtl,
-                             umma_instr_bundle_i.g_umma.b_buf_sel}) &&
-                (b_chain_prev_dmode != dmode_rtl))
+                !$isunknown({b_chain_prev_dmode,b_d0_dmode,b_d0_instr_info.b_buf_sel}) &&
+                (b_chain_prev_dmode != b_d0_dmode))
                 u_cg_b_dmode_transition.sample();
             // maxShift / columnShift are instruction fields; sample on
             // instruction valid even when reuse suppresses a B LS request.
@@ -4650,14 +4675,14 @@ endgroup : cg_umma_ppu2peer_req
                     end
                 // keep/reuse observations at accept: RTL reuse state from
                 // the entryId-indexed snapshot latched on the accept cycle
-                b_reuse_hit_bitmap         = umma_entry_cov[umma_accept_entry_id_q].b_reuse_hits;
+                // B reuse verdict is sampled on its owner-aligned D0 event.
                 a_resource_combination   = {1'b0, (inst_dec.bs != 2'd0), inst_dec.sp};
                 dependency_gate_active     = (|one_wg_a_rd_d_vec) || (|one_wg_d_wr_d_vec) ||
                                      (|two_wg_a_rd_d_vec) || (|two_wg_d_wr_d_vec);
                     // A/B keep-reuse groups sample the decode pair + RTL hits
                     a_reuse_hit = umma_entry_cov[umma_accept_entry_id_q].a_reuse_hit;
                     a_resource_set_id    = umma_entry_cov[umma_accept_entry_id_q].a_set_id;
-                    b_reuse_hit = b_reuse_hit_bitmap[inst_dec.b_buf_sel];
+                    // B reuse hit is not an accept-cycle observation.
                     u_cg_umma_a_keep_reuse.sample();
                     if ((inst_dec.a_reuse === 1'b1) && (a_reuse_hit === 1'b1)) begin
                         a_chain_resource = 2'd0;
@@ -4686,7 +4711,7 @@ endgroup : cg_umma_ppu2peer_req
                             u_cg_umma_a_resource_miss.sample();
                         end
                     end
-                    u_cg_umma_b_keep_reuse.sample();
+                    // B keep/reuse is sampled on the owner-aligned D0 event.
                 end
             end
 
@@ -5205,6 +5230,8 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .b1_reuse_hit(u_instr_read_ctrl.u_b_read_ctrl.d0_b1_reuse_hit),
     .b2_reuse_hit(u_instr_read_ctrl.u_b_read_ctrl.d0_b2_reuse_hit),
     .b3_reuse_hit(u_instr_read_ctrl.u_b_read_ctrl.d0_b3_reuse_hit),
+    .b_d0_valid(u_instr_read_ctrl.u_b_read_ctrl.d0_valid_rise_edge),
+    .b_d0_entry_id(u_instr_read_ctrl.oldest_instr_b_entry_id),
     .b_wr_push(u_instr_read_ctrl.umma_b_buffer_wr_addr_fifo_push),
     .b_wr_addr(u_instr_read_ctrl.umma_b_buffer_normal_wr_addr),
     // Per-lane physical write addresses (RTL b_buffer_paddr outputs, wrap
@@ -5231,7 +5258,7 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .b_d1_paddr_shift_7(u_instr_read_ctrl.u_b_read_ctrl.d1_shift_b_buffer_wr_paddr_7),
     .b_sub_buf_num(u_instr_read_ctrl.u_b_read_ctrl.d1_instr_b_sub_buffer_num),
     .b_p_buf_sel(u_instr_read_ctrl.umma_b_buffer_p_buf_sel),
-    .b_instr_p_buf_sel(u_instr_read_ctrl.umma_instr_p_buf_sel),
+    .b_instr_p_buf_sel(u_instr_read_ctrl.oldest_instr_p_buf_sel),
     .arb_mode(csrreg2ppumma_umma_arbiter_mode),
     .d1_instr_local_probe_valid(u_uop_issue_ctrl.d1_instr_local_probe_valid),
     .d1_instr_remote_probe_valid(u_uop_issue_ctrl.d1_instr_remote_probe_valid),
