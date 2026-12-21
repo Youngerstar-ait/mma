@@ -3626,12 +3626,11 @@ covergroup cg_umma_sfb_rsrc;
         bins set_2 = {2'd2};
         bins set_3 = {2'd3};
     }
-    // column identity within the set (4 entries)
+    // UMMA instruction entry carried by the SFB request (0..2).
     cp_sfb_entry_id : coverpoint sfb_entry_index {
         bins entry_0 = {2'd0};
         bins entry_1 = {2'd1};
         bins entry_2 = {2'd2};
-        bins entry_3 = {2'd3};
     }
     cx_sfb_set_entry : cross cp_sfb_set_id_legacy, cp_sfb_entry_id;
 endgroup : cg_umma_sfb_rsrc
