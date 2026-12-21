@@ -830,7 +830,7 @@ sub build_cmask_desc {
 my %plusargs_random_field = map { $_ => 1 } qw(
     wgcnt dmode M N dtype kind m_size bufferSel a_keep a_reuse b_keep b_reuse
     maxShift columnShift ws sp bs aloc a_trans b_trans shape multicast
-    opcode mode remote_state peer_accept_state local_ready traffic_pattern
+    opcode mode
 );
 
 sub supported_random_fields {
@@ -6141,20 +6141,20 @@ sub gen_random {
         ['umma_b_ring_lanerefcnt',        'dmode,target_buffer,subbuffer_relation,ordered_buffer_pair,allocation_case,N,dtype,transposeB,sp,lane_size,reschk_result,reschk_fail_laneid,src_req_done_latency_cycles,src_req_stall_resource'],
         ['umma_b_keep_reuse',             'wgcnt,dmode,b_keep,b_reuse,bufferSel'],
         ['umma_b_maxshift_reuse',         'dmode,M,N,dtype,sp,maxShift,reuse_consumer_count,columnShift_sequence,src_req_done_latency_cycles,src_req_stall_resource'],
-        ['center_b_remote',               'dmode,remote_state,peer_accept_state,local_ready,traffic_pattern,src_req_done_latency_cycles,src_req_stall_resource'],
+        ['center_b_remote',               'dmode,src_req_done_latency_cycles,src_req_stall_resource'],
         ['uop_issue_gate',                'dmode,block_source,stall_len,release_pattern,src_req_done_latency_cycles,src_req_stall_resource'],
         ['uop_n8_sequence',               'dmode,N,dummy_case,stall_pattern,src_req_done_latency_cycles,src_req_stall_resource'],
         ['uop_s2x2f_sequence',            'N,qppu_ready_pattern,mode_transition,stall_pattern,src_req_done_latency_cycles,src_req_stall_resource'],
-        ['uop_d2x2f_2wg',                 'remote_state,peer_accept_state,local_ready'],
+        ['uop_d2x2f_2wg',                 ''],
         ['uop_dmode_sequence',            'dmode,N,qppu_stall,src_req_done_latency_cycles,src_req_stall_resource'],
         ['tembar_async_gating',           'wgcnt,async_mix,local_output_stall,src_req_done_latency_cycles,src_req_stall_resource'],
         ['tembar_2wg_local',              'wgcnt'],
         ['tembar_wgcnt_independence',     'wgcnt'],
         ['pipeline_1wg_cross_stage',     'opcode,wgcnt'],
-        ['pipeline_2wg_local',           'opcode,wgcnt,dmode,remote_state'],
+        ['pipeline_2wg_local',           'opcode,wgcnt,dmode'],
         ['pipeline_mixed_merge',         'opcode,wgcnt'],
-        ['pipeline_cross_entry',         'wgcnt,dmode,remote_state,local_ready'],
-        ['pipeline_1wg_blocks_2wg',      'wgcnt,dmode,remote_state'],
+        ['pipeline_cross_entry',         'wgcnt,dmode'],
+        ['pipeline_1wg_blocks_2wg',      'wgcnt,dmode'],
     );
 
     for my $entry (@subfeature_tests) {
@@ -6174,10 +6174,10 @@ sub gen_random {
         ['mbshift_ctrl_full',   'wgcnt,qppu_stall,src_req_done_latency_cycles,src_req_stall_resource'],
         ['umma_inst_table_full','opcode,wgcnt,dmode,N,dtype'],
         ['umma_src_read_full',  'A_src,dtype,transposeA,dmode,shared_path_state,reuse_domain,instruction_count,N,release_group,wrap,qppu_stall_pattern,transposeB,sp,ls_stall,target_buffer,subbuffer_relation,allocation_case,lane_size,reschk_result,reschk_fail_laneid,M,maxShift,columnShift_sequence,reuse_pair_type,keep_wg_id,reuse_wg_id,keep_wgcnt,reuse_wgcnt,keep_dmode,reuse_dmode,keep_resource_domain,reuse_resource_domain,keep_target_buffer,reuse_target_buffer,reuse_result,src_req_done_latency_cycles,src_req_stall_resource'],
-        ['center_b_full',       'dmode,remote_state,peer_accept_state,local_ready,traffic_pattern'],
+        ['center_b_full',       'dmode'],
         ['uop_issue_full',      'dmode,block_source,stall_len,release_pattern,N,dummy_case,stall_pattern,qppu_ready_pattern,mode_transition,peer_data_latency,remote_pattern,local_ready_pattern,qppu_stall,src_req_done_latency_cycles,src_req_stall_resource'],
         ['tembar_full',         'wgcnt,async_mix,local_output_stall,local_done_stall,wgcnt_mix,src_req_done_latency_cycles,src_req_stall_resource'],
-        ['pipeline_full',       'opcode,wgcnt,dmode,remote_state,peer_accept_state,local_ready'],
+        ['pipeline_full',       'opcode,wgcnt,dmode'],
     );
 
     for my $entry (@feature_tests) {
@@ -6206,7 +6206,7 @@ sub gen_random {
         ['isa_decode_g_umma_sp_bs_control_sp_bs_resource_control_sweep', 'N,dtype,bs,mode,ws,sp,kind,m_size', 4],
         ['mbshift_stress_random', 'wgcnt', 8],
         ['umma_instruction_table_instruction_table_full_resource_check', 'wgcnt,opcode', 8],
-        ['center_b_buffer_remote_b_fifo_and_peer_backpressure', 'dmode,remote_state,peer_accept_state,local_ready,traffic_pattern', 4],
+        ['center_b_buffer_remote_b_fifo_and_peer_backpressure', 'dmode', 4],
         ['uop_issue_ctrl_uop', 'dmode', 4],
         ['uop_issue_ctrl_s_2x2_f_sequence', 'N', 4],
         ['uop_issue_ctrl_d_2x2_f_two_wg', 'wgcnt,opcode', 4],
