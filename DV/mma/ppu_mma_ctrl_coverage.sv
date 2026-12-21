@@ -1343,7 +1343,7 @@ module ppu_mma_ctrl_coverage(
             end
             // Compute after clear removal and push in this same process.
             if (umma_instr_valid_i) begin : uu_instr_lvl
-                int          e_i, overlap_class, best_overlap_class, best_overlap_entry;
+                int          e_i;
                 int unsigned pc_addr, pc_w, cc_addr, cc_w;
                 logic [2:0]  cdmode_i;
                 logic        entry_is_live, cons_acc;
@@ -1357,8 +1357,11 @@ module ppu_mma_ctrl_coverage(
                 // it and the whole pair is skipped. Producer acc needs no
                 // separate test on this path.
                 cons_acc = umma_instr_bundle_i.g_umma.acc;
-                best_overlap_class   = -1;
-                best_overlap_entry = -1;
+                umma_to_umma_instruction_overlap_class = -1;
+                blocking_instruction_entry_id = -1;
+                consumer_accumulate_enable = cons_acc;
+                consumer_wgcnt = umma_instr_common_info_i.wg_cnt;
+                consumer_dmode = cdmode_i;
                 predecessor_dependency_bitmap  = 2'b00;
                 umma_accept_order_queue.push_back(entry_id_nxt);
                 // Three slots including the consumer leave at most two predecessors.
@@ -1380,39 +1383,20 @@ module ppu_mma_ctrl_coverage(
                     // Adjacent windows have no common column.
                     if ((pc_addr < (cc_addr + cc_w)) &&
                         (cc_addr < (pc_addr + pc_w))) begin
-                        overlap_class = classify_range_overlap(pc_addr, pc_w, cc_addr, cc_w);
                         predecessor_dependency_bitmap[back] = 1'b1;
-                        // The newest match wins ties.
-                        if ((best_overlap_class < 0) || (overlap_class < best_overlap_class)) begin
-                            best_overlap_class   = overlap_class;
-                            best_overlap_entry = e_i;
+                        // Sample each live producer separately before advancing the loop.
+                        if (cons_acc) begin
+                            umma_to_umma_instruction_overlap_class =
+                                classify_range_overlap(pc_addr, pc_w, cc_addr, cc_w);
+                            blocking_instruction_entry_id = e_i;
+                            producer_wgcnt = umma_entry_cov[e_i].common.wg_cnt;
+                            producer_dmode = umma_entry_cov[e_i].dmode;
+                            u_cg_dep_umma_to_umma_instr.sample();
                         end
                     end
                 end
-                // Blocking on purpose: the covergroup is sampled in this
-                // same time step, so a non-blocking update would be seen
-                // as the previous value.
-                umma_to_umma_instruction_overlap_class = best_overlap_class;
-                blocking_instruction_entry_id    = best_overlap_entry;
-                consumer_accumulate_enable      = cons_acc;
-                // ---- the compared PAIR's attributes, assigned here so all
-                // of them describe the SAME (producer, consumer) pair on the
-                // SAME cycle: producer = the resident UMMA entry that
-                // overlapped, consumer = the instruction accepted now. ----
-                if (best_overlap_class >= 0) begin
-                    producer_wgcnt = umma_entry_cov[best_overlap_entry].common.wg_cnt;
-                    consumer_wgcnt = umma_instr_common_info_i.wg_cnt;
-                    producer_dmode     = umma_entry_cov[best_overlap_entry].dmode;
-                    consumer_dmode     = cdmode_i;
-                end
-                // Overwrite even on no match. Whole-entry clear/reset also clears this field.
+                // Store the combined distance once, including 00 for no overlap.
                 umma_entry_cov[entry_id_nxt].distance_bitmap <= predecessor_dependency_bitmap;
-                // acc=0 on the consumer means it does not touch D, so the
-                // pair is not a matrix-D RAW and nothing is sampled. That
-                // is the only acc test needed: the producer side is moot.
-                if ((best_overlap_class >= 0) && cons_acc) begin
-                    u_cg_dep_umma_to_umma_instr.sample();
-                end
             end
 
             // ---- async inflight queue (LDLSTMB / MBSHIFT) ----
@@ -3956,9 +3940,7 @@ covergroup cg_dep_umma_to_umma_instr;
 
     // instruction D-range overlap profile
     // 0=exact 1=producer_in_consumer 2=consumer_in_producer 3=partial
-    // The acc filter is enforced at the sample site (both producer and
-    // consumer must accumulate); it is repeated here as a guard so the
-    // coverpoint can never bin an acc-free pair if it is sampled elsewhere.
+    // Only the consumer needs acc enabled for a D RAW dependency.
     cp_instruction_column_overlap_profile : coverpoint umma_to_umma_instruction_overlap_class
                          iff (umma_to_umma_instruction_overlap_class >= 0 && consumer_accumulate_enable) {
         bins exact_same_range   = {0};
