@@ -776,7 +776,7 @@ print $fh <<'EOF';
     // Build both the transaction and GAC scheduler inputs once per test.
     // Preserve explicit BWG streams, hold tests and mixed PPUSCTRL traffic.
     function void randomize_umma_bwg_blocks();
-        int remaining, length, id, block_len;
+        int remaining, length, id, block_len, ppu0_vbase, ppu1_vbase;
         bit [511:0] used;
         if (!mma_seq_en || ppusctrl_seq_en || !random_test_mode ||
             local_bwg_hold_en || req_num <= 0 ||
@@ -821,9 +821,15 @@ print $fh <<'EOF';
             local_bwg_instr_num_q.push_back(length);
             remaining -= length;
         end
-        while (ppu0_ls_vbase_q.size() < local_bwg_id_q.size()) begin
-            ppu0_ls_vbase_q.push_back(ppu0_ls_vbase_q[0]);
-            ppu1_ls_vbase_q.push_back(ppu1_ls_vbase_q[0]);
+        // A singleton -1 requests one independent 12-bit VBase per
+        // BWG and PPU. Keep the generated queues shared by GAC and sequencer.
+        ppu0_vbase = ppu0_ls_vbase_q[0];
+        ppu1_vbase = ppu1_ls_vbase_q[0];
+        ppu0_ls_vbase_q.delete();
+        ppu1_ls_vbase_q.delete();
+        foreach (local_bwg_id_q[i]) begin
+            ppu0_ls_vbase_q.push_back(ppu0_vbase == -1 ? $urandom_range(4095, 0) : ppu0_vbase);
+            ppu1_ls_vbase_q.push_back(ppu1_vbase == -1 ? $urandom_range(4095, 0) : ppu1_vbase);
         end
     endfunction
 
@@ -1067,6 +1073,12 @@ print $fh <<'EOF';
         apply_random_fields();
     if (local_bwg_id_q.size() == 1 && local_bwg_id_q[0] == -1)
         randomize_umma_bwg_blocks();
+    foreach (ppu0_ls_vbase_q[i])
+        if (ppu0_ls_vbase_q[i] == -1)
+            $fatal(1, "Random PPU0 LS VBase requires a random BWG stream");
+    foreach (ppu1_ls_vbase_q[i])
+        if (ppu1_ls_vbase_q[i] == -1)
+            $fatal(1, "Random PPU1 LS VBase requires a random BWG stream");
 endfunction : get_plusargs
 
 function void pscPlusargs::get_instruction();
