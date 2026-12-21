@@ -653,8 +653,11 @@ constraint c_a_ls_desc {
         cb2ppumma.a_ls_desc[31:30]   == 2'b00;
         cb2ppumma.a_ls_desc[60:46]   == 15'b0;
         cb2ppumma.a_ls_desc[63:61]   inside {3'b000, 3'b001, 3'b010, 3'b011, 3'b100};
-        cb2ppumma.a_ls_desc[29:16]   > 0;
-        cb2ppumma.a_ls_desc[45:32]   > 0;
+        // With A from MB this field is the packed MB lane, not an LS stride.
+        (opcode != OPCODE_G_UMMA || cb2ppumma.aloc == 1'b0) ->
+            cb2ppumma.a_ls_desc[29:16] > 0;
+        (opcode != OPCODE_G_UMMA || cb2ppumma.aloc == 1'b0) ->
+            cb2ppumma.a_ls_desc[45:32] > 0;
         cb2ppumma.a_ls_desc[13:0]    + 3 * cb2ppumma.a_ls_desc[29:16] < 512;
         cb2ppumma.a_ls_desc[13:0]    + 3 * cb2ppumma.a_ls_desc[45:32] < 512;
         cb2ppumma.b_ls_desc[15:14]   == 2'b00;

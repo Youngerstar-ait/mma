@@ -6741,6 +6741,60 @@ sub gen_corner_content {
         }
         emit_test("umma_corner_mma_tembar_pc_groupid_highbits_test", undef, [@f], "directed");
     }
+    # One LDLSTMB only. Check the actual CBData decrement independently
+    # of the source stall and QPPU done paths.
+    emit_test("umma_corner_ldlstmb_128x256b_cbdata_credit_stall_lat100_test", undef, [
+        "req_num = 1",
+        "src_req_stall_resource = $stall_res_val{LDLSTMB}",
+        "src_req_done_latency_cycles = 100",
+        "check_ldlstmb_cbdata_credit_after_100 = 1",
+        ldlstmb_fields(0, { wg_cnt => 0, shape => 0, multicast => 0,
+                           decompress => 0, qppu_id => 0, group_number => 0, mb_addr => 0 }),
+    ], "directed");
+
+    # A MB -> A LS -> A MB. In the middle request the high half of
+    # a_ls_desc[31:0] is a live LS stride; 16 is legal while 0xffff is not.
+    # Half mode also admits 16 on the unused auxiliary MB addresses.
+    {
+        my @f = ("req_num = 3", "instr_gap_cycle = 0");
+        for my $i (0 .. 2) {
+            my $ls = $i == 1;
+            my $lane_addr = $ls ? (16 << 16) : 0;
+            push @f, umma_fields($i, resolve_dmode('S4x1H', {
+                kind => 0, sp => 0, bs => 0, aloc => $ls ? 0 : 1, acc => 0,
+                n_size => 4, qppu_id => 0, group_number => 0,
+                a_keep => 0, a_reuse => 0, a_trans => 0, b_trans => 0,
+                meta_mb_addr => $lane_addr | 64, sfa_mb_addr => $lane_addr | 128,
+                sfb_mb_addr => $lane_addr | 192, d_mb_addr => $lane_addr | 256,
+            }));
+            # Use the packed A MB address on MB requests and a legal
+            # LBO/SBO descriptor on the LS request.
+            my $a_desc = $ls ? ((32 << 32) | $lane_addr) : 0;
+            push @f, "req${i}_a_ls_desc=$a_desc";
+        }
+        emit_test("umma_corner_a_mb_ls_mb_lane_switch_test", undef, \@f, "directed");
+    }
+
+    # WS sparse ends at N=128, and B reuse requires 1WG WS. Keep a
+    # separate sparse N=256 case in non-WS 4x1 to cover that geometry.
+    for my $reuse_chain (0, 1) {
+        my $count = $reuse_chain ? 5 : 1;
+        my @f = ("req_num = $count", "instr_gap_cycle = 0");
+        for my $i (0 .. $count - 1) {
+            push @f, umma_fields($i, resolve_dmode('S4x1F', {
+                kind => 0, wg_cnt => 0, ws => $reuse_chain, sp => 1, bs => 0,
+                n_size => $reuse_chain ? 16 : 32, qppu_id => 0, group_number => 0,
+                a_type => 0, b_type => 0, d_type => 0, aloc => 0, acc => 0,
+                a_keep => 0, a_reuse => 0, b_keep => $reuse_chain, b_reuse => $i ? 1 : 0,
+                b_buf_sel => 0, a_trans => 0, b_trans => 0, b_ls_desc => 0,
+                max_shift => 0, mask_en => 0, mask_data => 0,
+                d_mb_addr => 256, meta_mb_addr => 128, sp_sel => 0,
+            }));
+        }
+        my $tag = $reuse_chain ? 'n128_b_reuse_x4' : 'n256_no_shift';
+        emit_test("umma_corner_4x1_sparse_${tag}_test", undef, \@f, "directed");
+    }
+
     # ---- End handwritten corner tests -------------------------------
 }
 
