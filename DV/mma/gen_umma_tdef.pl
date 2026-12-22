@@ -4561,6 +4561,25 @@ emit_test(
         ], "directed");
     }
 
+    # M01/M02: cross scale IDs at N=64 and compare dense with sparse
+    # while holding SFB_ID and the B descriptor fixed.
+    for my $id (0..3) {
+        my @f = ("req_num = 5");
+        for my $i (0..4) {
+            my $sfb = $i == 4 ? 0 : $i;
+            push @f, umma_fields($i, resolve_dmode('S4x1F', resolve_dtype('mxf8f6f4', {
+                n_size => 8, aloc => 0, acc => 0, bs => 1,
+                sp => $i == 4 ? 1 : 0, a_type => 0, b_type => 0, b_neg => 0,
+                a_trans => 0, b_trans => 0, a_reuse => 0, b_reuse => 0,
+                b_ls_desc => ((4 << 32) | (4 << 16) | 32),
+                sfa_id => $id, sfb_id => $sfb,
+                meta_mb_addr => 128, sfa_mb_addr => 256,
+                sfb_mb_addr => 384, d_mb_addr => 0,
+            })));
+        }
+        emit_test("umma_corner_mx_scale_ids_sfa${id}_test", undef, \@f, "directed");
+    }
+
     # ---- Completion sweep: B ring wrap, ordered pairs and backpressure ----
     for my $start (0..3) {
         my @f = ("req_num = 5");
@@ -6791,6 +6810,84 @@ sub gen_corner_content {
         }
         my $tag = $reuse_chain ? 'n128_b_reuse_x4' : 'n256_no_shift';
         emit_test("umma_corner_4x1_sparse_${tag}_test", undef, \@f, "directed");
+    }
+
+    # D04: M128 WS uses the first CMASK submask only.
+    for my $dt ('tf32', 'f8f6f4') {
+        my @f = ("req_num = 3");
+        my @n = (8, 16, 32);
+        for my $i (0 .. $#n) {
+            push @f, umma_fields($i, resolve_dmode('S4x1F', resolve_dtype($dt, {
+                ws => 1, sp => 0, bs => 0, n_size => $n[$i], aloc => 0,
+                acc => 0, a_trans => 0, b_trans => 0, a_reuse => 0, b_reuse => 0,
+                a_type => $dt eq 'tf32' ? 2 : 0, b_type => $dt eq 'tf32' ? 2 : 0,
+                d_type => 1, b_keep => 0, mask_en => 1, max_shift => 0, d_mb_addr => 256,
+                mask_data => build_cmask_desc(states => [1, 0, 0, 0]),
+            })));
+        }
+        emit_test("umma_corner_ws_m128_single_cmask_${dt}_test", undef, \@f, "directed");
+    }
+
+    # S01/S03/S04: isolate the SFB span from A, SFA and D. One producer
+    # and one SHIFT per test keeps the boundary probe free of prior pairs.
+    my @sfb_edges = (
+        ['single', 'S4x1F', 32, 64, 64, 72],
+        ['half_n', 'D2x2F', 128, 64, 65, 66],
+    );
+    for my $dm ('S4x1F', 'D2x2F') {
+        my $wg = $dmode_map{$dm}->{wg_cnt};
+        my @n = $wg ? (48, 64, 80, 240, 256) : (24, 32, 40, 248, 256);
+        for my $n (@n) {
+            my $width = int(($n + ($wg ? 63 : 31)) / ($wg ? 64 : 32));
+            push @sfb_edges, ['tail', $dm, $n, 96, 95 + $width, 96 + $width];
+        }
+    }
+    for my $edge (@sfb_edges) {
+        my ($tag, $dm, $n, $sfb, $overlap, $disjoint) = @$edge;
+        my $wg = $dmode_map{$dm}->{wg_cnt};
+        for my $probe (['overlap', $overlap], ['disjoint', $disjoint]) {
+            my ($relation, $column) = @$probe;
+            my $mode = lc($dm);
+            emit_test("umma_corner_sfb_${tag}_${mode}_n${n}_${relation}_test", undef, [
+                "req_num = 2", "instr_gap_cycle = 0",
+                "src_req_stall_resource = $stall_res_val{SFB}",
+                "src_req_done_latency_cycles = 20",
+                umma_fields(0, resolve_dmode($dm, resolve_dtype('mxf8f6f4', {
+                    n_size => $n / 8, aloc => 0, acc => 0, ws => 0, sp => 0, bs => 1,
+                    a_type => 0, b_type => 0, a_trans => 0, b_trans => 0,
+                    a_reuse => 0, b_reuse => 0, sfa_id => 0, sfb_id => 0,
+                    qppu_id => 0, group_number => 0, sfa_mb_addr => 16,
+                    sfb_mb_addr => $sfb, d_mb_addr => 256,
+                }))),
+                mbshift_fields(1, { wg_cnt => $wg, qppu_id => 0, group_number => 0,
+                                    mb_addr => $column }),
+            ], "directed");
+        }
+    }
+
+    # U01: mask one 8-column slice at the beginning, middle or end,
+    # then mask the entire N=64 range. ACC is explicit on every request.
+    for my $acc (0, 1) {
+        my @f = ("req_num = 4", "instr_gap_cycle = 0");
+        my @windows = ([0, 8], [24, 8], [56, 8], [0, 64]);
+        for my $i (0 .. $#windows) {
+            my ($start, $width) = @{$windows[$i]};
+            # Start within a 256-column unmasked atom, leaving start
+            # columns before the masked slice; the next gap exceeds N.
+            my $desc = build_cmask_desc(
+                offsets => [$start ? 256 - $start : 0, 0, 0, 0],
+                states => [$start == 0 ? 1 : 0, 0, 0, 0],
+                mask_size => $width, nonmask_size => 256,
+            );
+            push @f, umma_fields($i, resolve_dmode('S4x1F', {
+                kind => 0, ws => 1, sp => 0, bs => 0, n_size => 8,
+                aloc => 0, acc => $acc, a_type => 0, b_type => 0, d_type => 0,
+                a_trans => 0, b_trans => 0, a_reuse => 0, b_reuse => 0,
+                mask_en => 1, mask_data => $desc, max_shift => 0,
+                d_mb_addr => 256, qppu_id => 0, group_number => 0,
+            }));
+        }
+        emit_test("umma_corner_cmask_ff_position_acc${acc}_test", undef, \@f, "directed");
     }
 
     # ---- End handwritten corner tests -------------------------------
