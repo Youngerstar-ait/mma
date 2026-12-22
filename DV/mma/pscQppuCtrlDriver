@@ -345,7 +345,10 @@ class pscQppuCtrlDriver #(int QPPU_IDX = 0) extends uvm_driver #(pscQppuCtrlTran
     // per-wg_cnt split queues (taken_cnter/req) let a wg_cnt=0 reset/clear
     // in the same timestep overwrite a pending wg_cnt=1 drive on the shared
     // interface signal, and vice versa.
-    int ppu2qppumma_taken_cnter[psceQppuMmaTransType][$];
+    localparam int MAX_TAKEN_AHEAD = 5;
+    int mma_taken_latency = -1;
+    int taken_pending[psceQppuMmaTransType] = '{default: 0};
+    pscQppuMmaTran taken_req[psceQppuMmaTransType][$];
     int ppu2qppumma_ldlstmb_mbshift_taken_cnter[psceQppuMmaTransType][bit][$];
     pscQppuMmaTran ppu2qppumma_req[psceQppuMmaTransType][$];
     pscQppuMmaTran ppu2qppumma_ldlstmb_mbshift_req[psceQppuMmaTransType][bit][$];
@@ -425,6 +428,7 @@ function pscQppuCtrlDriver::new(string name, uvm_component parent);
     // it out of the time-0 race with config_db).
     rd_plusargs = new("rd_plusargs");
     rand_return_mode = rd_plusargs.random_test_mode;
+    void'($value$plusargs("qppu_mma_taken_latency=%d", mma_taken_latency));
 
     // for(psceQppuMmaTransType t=t.first();;t=t.next())begin
     //     ppu2qppumma_req[t][0] = new();
@@ -527,7 +531,6 @@ task pscQppuCtrlDriver::main_phase(uvm_phase phase);
                 qppu_mma_return_taken(pscvSfa);
                 qppu_mma_return_taken(pscvSfb);
                 qppu_mma_return_taken(pscvA);
-                qppu_mma_return_taken(pscvB);
                 qppu_mma_return_taken(pscvMeta);
                 qppu_mma_return_taken(pscvMbShift);
                 qppu_mma_return_taken(pscvLdlstmbChekDep, 0);
@@ -1076,11 +1079,14 @@ task pscQppuCtrlDriver::return_collect_done(psceQppuMmaTransType t, bit wg_cnt =
             // can no longer overwrite a pending wg_cnt=1 drive (and vice
             // versa) issued to the same interface signal in one timestep.
             return_collect_signal(t, 0, 0, wg_cnt);
-            wait(ppu2qppumma_req[t].size() > 0);
-            if(t inside {pscvA, pscvB, pscvMeta, pscvSfa, pscvSfb, pscvMbShift})begin
-                ppu2qppumma_taken_cnter[t].push_back(int'($time));
+            if(t inside {pscvA, pscvMeta, pscvSfa, pscvSfb, pscvMbShift})begin
+                wait(taken_req[t].size() > 0);
+                req = taken_req[t].pop_front();
             end
-            req = ppu2qppumma_req[t].pop_front();
+            else begin
+                wait(ppu2qppumma_req[t].size() > 0);
+                req = ppu2qppumma_req[t].pop_front();
+            end
             `uvm_info(get_type_name(), $sformatf("Return done signal %s", req.sprint),UVM_LOW)
             if(t == pscvUop)begin
                 if(req.is_dummy)begin
@@ -1177,6 +1183,9 @@ task pscQppuCtrlDriver::return_collect_done(psceQppuMmaTransType t, bit wg_cnt =
                 if(!(t inside{ pscvLdlstmb, pscvLdlstmbChekDep}))
                     `uvm_error(get_type_name(), $sformatf("QppuMmaTransType %s Not exist", t))
             endcase
+            // Count the active completion as outstanding until done is driven.
+            if(t inside {pscvA, pscvMeta, pscvSfa, pscvSfb, pscvMbShift})
+                taken_pending[t]--;
         end
         // LDLSTMB done: single per-QPPU FIFO (wg_cnt keyed inside each
         // pscsMmaInsDone entry), one return loop per QPPU. The split
@@ -1245,23 +1254,19 @@ task pscQppuCtrlDriver::qppu_mma_return_taken(psceQppuMmaTransType t, bit wg_cnt
             pipeline_sim(int'($time), 0, cap_time, taken_delay);
             qppu_mma_taken_signal(t, 1, wg_cnt);
         end
-        else if(ppu2qppumma_taken_cnter[t].size()> 0)begin
-            int cap_time;
+        else if(t != pscvLdlstmbChekDep &&
+                ppu2qppumma_req[t].size() > 0 && taken_pending[t] < MAX_TAKEN_AHEAD)begin
+            pscQppuMmaTran req;
             int taken_delay;
-            cap_time = ppu2qppumma_taken_cnter[t].pop_front();
-            // Source-request taken returns after a per-event urandom delay
-            // in random tests; the LDLSTMB chkdep taken (this QPPU's credit
-            // release) additionally honors config ldlstmb_chkdep_taken_delay
-            // (-1 = default urandom window, other = fixed delay). The
-            // per-QPPU override qppu_mbshift_taken_delay (-1 = off) pins the
-            // MBSHIFT src-req taken of this QPPU for slow-QPPU tests.
+            req = ppu2qppumma_req[t].pop_front();
+            // The per-QPPU MBSHIFT override still takes precedence.
             taken_delay = (t == pscvMbShift && m_config.qppu_mbshift_taken_delay != -1)
                             ? m_config.qppu_mbshift_taken_delay
-                            : rand_return_delay(0, rand_return_mode ? 4 : 0);
-
-
-            pipeline_sim(int'($time), 0, cap_time, taken_delay);
+                            : path_done_latency(mma_taken_latency, 0, 4);
+            pipeline_sim(int'($time), 0, req.cap_time, taken_delay);
             qppu_mma_taken_signal(t, 1, wg_cnt);
+            taken_pending[t]++;
+            taken_req[t].push_back(req);
         end
 
     end
