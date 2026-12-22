@@ -6865,6 +6865,31 @@ sub gen_corner_content {
         }
     }
 
+    # U01: mask one 8-column slice at the beginning, middle or end,
+    # then mask the entire N=64 range. ACC is explicit on every request.
+    for my $acc (0, 1) {
+        my @f = ("req_num = 4", "instr_gap_cycle = 0");
+        my @windows = ([0, 8], [24, 8], [56, 8], [0, 64]);
+        for my $i (0 .. $#windows) {
+            my ($start, $width) = @{$windows[$i]};
+            # Start within a 256-column unmasked atom, leaving start
+            # columns before the masked slice; the next gap exceeds N.
+            my $desc = build_cmask_desc(
+                offsets => [$start ? 256 - $start : 0, 0, 0, 0],
+                states => [$start == 0 ? 1 : 0, 0, 0, 0],
+                mask_size => $width, nonmask_size => 256,
+            );
+            push @f, umma_fields($i, resolve_dmode('S4x1F', {
+                kind => 0, ws => 1, sp => 0, bs => 0, n_size => 8,
+                aloc => 0, acc => $acc, a_type => 0, b_type => 0, d_type => 0,
+                a_trans => 0, b_trans => 0, a_reuse => 0, b_reuse => 0,
+                mask_en => 1, mask_data => $desc, max_shift => 0,
+                d_mb_addr => 256, qppu_id => 0, group_number => 0,
+            }));
+        }
+        emit_test("umma_corner_cmask_ff_position_acc${acc}_test", undef, \@f, "directed");
+    }
+
     # ---- End handwritten corner tests -------------------------------
 }
 
