@@ -2918,7 +2918,7 @@ covergroup cg_umma_b_quadrant;
     }
 endgroup : cg_umma_b_quadrant
 
-covergroup cg_umma_b_read;
+covergroup cg_umma_b_read with function sample(input inst_dec_t req_instr);
     option.per_instance = 1;
 
     // B LS request address classes
@@ -2928,14 +2928,14 @@ covergroup cg_umma_b_read;
         bins addr_high = {[14'h2000:14'h3FFF]};
     }
     // B type family x transpose -> request unit {1,2,4,8} core matrices
-    cp_b_type_family : coverpoint inst_dec.kind {
+    cp_b_type_family : coverpoint req_instr.kind {
         bins f16  = {3'd0};
         bins tf32 = {3'd1};
         bins i8   = {3'd2};
         bins f8   = {3'd3};
         ignore_bins mx = {3'd4, 3'd5};
     }
-    cp_b_trans : coverpoint inst_dec.b_trans {
+    cp_b_trans : coverpoint req_instr.b_trans {
         bins k_major = {1'b0};
         bins n_major = {1'b1};
     }
@@ -4692,7 +4692,7 @@ endgroup : cg_umma_ppu2peer_req
                 b_ls_descriptor_address   = b_d.b_ls_desc[13:0];
                 b_access_unit      = (b_d.kind == 3'd2) ? (b_d.b_trans ? 4 : 1) :
                                   (b_d.kind == 3'd1) ? (b_d.b_trans ? 2 : 1) : 1;
-                u_cg_umma_b_read.sample();
+                u_cg_umma_b_read.sample(b_d);
             end
             // Sample b_p_buf_sel on the allocation push cycle.
             if (b_wr_push === 1'b1)
