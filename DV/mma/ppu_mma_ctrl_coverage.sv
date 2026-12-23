@@ -2697,10 +2697,10 @@ covergroup cg_umma_a_read with function sample(
         bins col_max = {16'd511};
     }
 
-    // lane field encoding: 0 = lane 0, 1 = lane 16 (confirmed)
+    // The upper address field carries the numeric lane ID.
     cp_a_mb_lane_id : coverpoint mb_address[31:16] iff (!is_ls) {
         bins lane_0  = {16'd0};
-        bins lane_16 = {16'd1};
+        bins lane_16 = {16'd16};
     }
 
     cp_a_mb_addr: cross cp_a_mb_col_id, cp_a_mb_lane_id;
