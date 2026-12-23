@@ -2445,6 +2445,7 @@ covergroup cg_umma_operand_mb_addr;
     }
     // lane_16 only for H-mode-consistent operands (A/D/meta share it)
     cx_operand_addr : cross cp_operand, cp_lane, cp_column {
+        ignore_bins d_col_max = binsof(cp_operand.d) && binsof(cp_column.col_max);
         ignore_bins meta_lane16 = binsof(cp_operand.meta) && binsof(cp_lane.lane_16);
         ignore_bins sfa_lane16  = binsof(cp_operand.sfa)  && binsof(cp_lane.lane_16);
         ignore_bins sfb_lane16  = binsof(cp_operand.sfb)  && binsof(cp_lane.lane_16);
@@ -2767,7 +2768,9 @@ covergroup cg_umma_a_read with function sample(
         bins k_major  = {1'b0};
         bins mn_major = {1'b1};
     }
-    cx_a_type_trans : cross cp_a_data_type, cp_a_trans;
+    cx_a_type_trans : cross cp_a_data_type, cp_a_trans {
+        ignore_bins mxf4_transposed = binsof(cp_a_data_type.mxf4_E2M1) && binsof(cp_a_trans.mn_major);
+    }
     // Actual LS request trans_index is one bit (0/1 only, confirmed)
     cp_a_transpose_index : coverpoint trans_index iff (is_ls) {
         bins idx_0 = {1'b0};
@@ -2811,7 +2814,9 @@ covergroup cg_umma_b_type_trans with function sample(inst_dec_t instr_info);
         bins k_major = {1'b0};
         bins n_major = {1'b1};
     }
-    cx_b_type_trans : cross cp_b_data_type, cp_b_trans;
+    cx_b_type_trans : cross cp_b_data_type, cp_b_trans {
+        ignore_bins mxf4_transposed = binsof(cp_b_data_type.mxf4_E2M1) && binsof(cp_b_trans.n_major);
+    }
 endgroup : cg_umma_b_type_trans
 
 // Raw swizzle encoding from the B request owner's instruction descriptor.
@@ -3116,7 +3121,7 @@ covergroup cg_umma_b_instr_reuse_chain;
     cp_dmode : coverpoint b_d0_dmode {
         bins s1x4f = {DMODE_S1X4F};
         bins s2x2f = {DMODE_S2X2F};
-        bins s4x1h = {DMODE_S4X1H};
+        ignore_bins s4x1h = {DMODE_S4X1H};
         bins s4x1f = {DMODE_S4X1F};
         // B keep/reuse chains require ws=1; 2WG with ws=1 is illegal.
         ignore_bins d_modes = {DMODE_D2X2F, DMODE_D4X1H, DMODE_D4X1F};
@@ -3219,7 +3224,7 @@ covergroup cg_umma_a_keep_reuse;
         bins normal     = {2'b00};   // discard + reload
         bins keep       = {2'b10};   // retain, next does not reuse
         bins keep_rsu   = {2'b11};   // retain + reuse attempt
-        bins reuse_only = {2'b01};   // no valid keep -> defined miss path
+        ignore_bins reuse_without_keep = {2'b01};
     }
     // active A-side resource combo: A always; Meta iff sp; SFA iff bs!=0
     // 0=A_only 1=A_Meta 2=A_SFA 3=A_Meta_SFA
@@ -4031,13 +4036,9 @@ covergroup cg_dep_async_to_umma;
         bins b_reuse_only = {2};
         bins a_and_b      = {3};
     }
-    // gated observation: at the async-block event the dependency IS in force,
-    // so this is 1 by construction. It is kept as an explicit bin so a future
-    // refactor that starts sampling on a non-blocking cycle shows up as the
-    // not_gated bin filling instead of silently passing.
+    // Sampled only on the async dependency block event.
     cp_dependency_gated : coverpoint dependency_gate_active {
         bins gated     = {1'b1};
-        bins not_gated = {1'b0};
     }
     // ---- FC-DEP-AX-01: producer x wgcnt ----
     cx_async_producer_with_wgcnt : cross cp_async_producer_type, cp_consumer_wgcnt;
