@@ -1037,33 +1037,10 @@ module ppu_mma_ctrl_coverage(
     // mbshift->ldlstmb sequence pattern class (monitor classification):
     // 0=direct alternation 1=multiple pair batch 2=other-wg interleaved
     // 3=non-4x256 ldlstmb between two 4x256
-    int unsigned  ml_seq_cls_q;
-    int unsigned  ml_pair_run_q;   // consecutive 4x256b LDLSTMB count in a batch
-    int unsigned  ml_last_wg_q;    // wg domain of the last accepted MBSHIFT
-    logic         ml_last_was_mbshift_q;  // an MBSHIFT immediately precedes
-    // accept-cycle identity of the LDLSTMB instruction, latched because
-    // ev_ldlstmb_accept is registered and the bundle will have advanced by then
-    logic [2:0]   ldlstmb_accept_shape_q;
-    logic         ldlstmb_accept_wgcnt_q;
-
-    // FC-DEP-ML association class for the instruction being accepted THIS
-    // cycle. Pure combinational from the current registers and the current
-    // accept inputs, so the value sampled and the value stored are the same
-    // one: an instruction-to-instruction relationship must not be reported one
-    // cycle late, or a back-to-back accept on the next cycle would be
-    // attributed to the wrong instruction.
-    function automatic int unsigned mbshift_ldlstmb_class_now(
-        input logic        ldlstmb_accept,
-        input logic [2:0]  ldlstmb_shape,
-        input logic        ldlstmb_wgcnt,
-        input logic        pair_run_is_zero,
-        input logic        last_was_mbshift,
-        input logic        last_wgcnt);
-        if (ldlstmb_shape != 3'h1)   return 3;   // non-4x256b never associates
-        if (ldlstmb_wgcnt != last_wgcnt) return 2;   // foreign wg domain
-        if (last_was_mbshift && pair_run_is_zero) return 0;  // one-to-one
-        return 1;                                 // further member of a batch
-    endfunction
+    logic ml_has_shift_q, ml_last_shift_wg_q;
+    logic [1:0] ml_seen_shift_q, ml_seen_l4_q, ml_seen_lx_after_l4_q;
+    wire ml_load_wg = ldlstmb_instr_common_info_i.wg_cnt;
+    wire ml_load_is_l4 = ldlstmb_instr_bundle_i.g_ldlstmb.shape == 3'h1;
 
     // per-instruction peer remote-B request count: peer_push_cnt snapshot
     // at accept vs current value gives the requests this instruction issued
@@ -1110,8 +1087,11 @@ module ppu_mma_ctrl_coverage(
             src_outst_meta_q <= 0; src_outst_sfa_q <= 0; src_outst_sfb_q <= 0;
             umma_accept_order_queue.delete();
             async_q.delete();
-            ml_seq_cls_q <= 0; ml_pair_run_q <= 0; ml_last_wg_q <= 0;
-            ml_last_was_mbshift_q <= 1'b0;
+            ml_has_shift_q <= 1'b0;
+            ml_last_shift_wg_q <= 1'b0;
+            ml_seen_shift_q <= '0;
+            ml_seen_l4_q <= '0;
+            ml_seen_lx_after_l4_q <= '0;
             umma_to_umma_uop_overlap_class <= -1;
             umma_to_umma_instruction_overlap_class = -1;
             stalled_uop_id_position <= 0;
@@ -1456,34 +1436,21 @@ module ppu_mma_ctrl_coverage(
             // SHAPE_4X256B is 3'h1 (gc_ppu_mma_ldlstmb_read_ctrl localparam),
             // NOT 0 - 0 is SHAPE_128X256B. Getting this backwards would swap
             // "is 4x256b" with "is not 4x256b".
-            if (ev_mbshift_accept) begin
-                ml_last_wg_q          <= mbshift_instr_common_info_i.wg_cnt;
-                ml_last_was_mbshift_q <= 1'b1;
-                ml_pair_run_q         <= 0;
+            if (ldlstmb_instr_valid_i && ml_seen_shift_q[ml_load_wg]) begin
+                if (ml_load_is_l4) begin
+                    ml_seen_l4_q[ml_load_wg] <= 1'b1;
+                    ml_seen_lx_after_l4_q[ml_load_wg] <= 1'b0;
+                end else if (ml_seen_l4_q[ml_load_wg]) begin
+                    ml_seen_lx_after_l4_q[ml_load_wg] <= 1'b1;
+                end
             end
-            if (ev_ldlstmb_accept) begin
-                // latch the accept-cycle identity so the registered
-                // ev_ldlstmb_accept pulse samples this instruction, not the next
-                ldlstmb_accept_shape_q <= ldlstmb_instr_bundle_i.g_ldlstmb.shape;
-                ldlstmb_accept_wgcnt_q <= ldlstmb_instr_common_info_i.wg_cnt;
-                // same function the sampler uses, so the stored history and the
-                // sampled value can never disagree
-                ml_seq_cls_q <= mbshift_ldlstmb_class_now(
-                    1'b1,
-                    ldlstmb_instr_bundle_i.g_ldlstmb.shape,
-                    ldlstmb_instr_common_info_i.wg_cnt,
-                    (ml_pair_run_q == 0),
-                    ml_last_was_mbshift_q,
-                    ml_last_wg_q[0]);
-                ml_last_was_mbshift_q <= 1'b0;
-                if (ldlstmb_instr_bundle_i.g_ldlstmb.shape != 3'h1)
-                    ml_pair_run_q <= 0;
-                else if (ldlstmb_instr_common_info_i.wg_cnt != ml_last_wg_q[0])
-                    ml_pair_run_q <= 0;
-                else if (ml_last_was_mbshift_q && (ml_pair_run_q == 0))
-                    ml_pair_run_q <= 1;
-                else
-                    ml_pair_run_q <= ml_pair_run_q + 1;
+            // A simultaneous new shift starts the next sequence in its domain.
+            if (mbshift_instr_valid_i) begin
+                ml_has_shift_q <= 1'b1;
+                ml_last_shift_wg_q <= mbshift_instr_common_info_i.wg_cnt;
+                ml_seen_shift_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b1;
+                ml_seen_l4_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b0;
+                ml_seen_lx_after_l4_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b0;
             end
 
             // Restart source counters on accept.
@@ -2433,10 +2400,10 @@ covergroup cg_umma_operand_mb_addr;
         bins sfb  = {2};
         bins d    = {3};
     }
-    // lane field encoding: 0 = lane 0, 1 = lane 16 (confirmed)
+    // The upper address field holds the numeric lane ID.
     cp_lane : coverpoint operand_lane {
         bins lane_0  = {16'd0};
-        bins lane_16 = {16'd1};
+        bins lane_16 = {16'd16};
     }
     cp_column : coverpoint operand_col {
         bins col_min = {16'd0};
@@ -4159,11 +4126,12 @@ covergroup cg_dep_mbshift_to_ldlstmb;
     // FC-DEP-ML-03: every pattern in every wgcnt domain
     cx_mbshift_ldlstmb_pattern_with_wgcnt :
         cross cp_mbshift_ldlstmb_pattern, cp_mbshift_ldlstmb_wgcnt {
-        // "one-to-one alternation" and "foreign domain" are contradictory: an
-        // alternating pair is by definition built from the same domain
-        ignore_bins alternating_from_foreign_domain =
-            binsof(cp_mbshift_ldlstmb_wgcnt.different_wgcnt) &&
-            binsof(cp_mbshift_ldlstmb_pattern.direct_alternation);
+        ignore_bins foreign_pattern_same_domain =
+            binsof(cp_mbshift_ldlstmb_pattern.different_wgcnt_interleaved) &&
+            !binsof(cp_mbshift_ldlstmb_wgcnt.different_wgcnt);
+        ignore_bins same_domain_pattern_foreign =
+            !binsof(cp_mbshift_ldlstmb_pattern.different_wgcnt_interleaved) &&
+            binsof(cp_mbshift_ldlstmb_wgcnt.different_wgcnt);
     }
 endgroup : cg_dep_mbshift_to_ldlstmb
 
@@ -4907,21 +4875,18 @@ endgroup : cg_umma_ppu2peer_req
                     u_cg_dep_umma_to_mbshift.sample();
             end
             // ---- FC-DEP-ML: MBSHIFT -> LDLSTMB.4x256b association ----
-            // Sampled in the SAME cycle the 4x256b LDLSTMB is accepted, and the
-            // class comes from the same function that drives the history
-            // register, so the reported pattern belongs to exactly this
-            // instruction. Registering the event first would let a back-to-back
-            // accept steal the previous instruction's classification.
-            if (ev_ldlstmb_accept &&
-                (ldlstmb_accept_shape_q == 3'h1)) begin
-                mbshift_ldlstmb_pattern = mbshift_ldlstmb_class_now(
-                    1'b1,
-                    ldlstmb_accept_shape_q,
-                    ldlstmb_accept_wgcnt_q,
-                    (ml_pair_run_q == 0),
-                    ml_last_was_mbshift_q,
-                    ml_last_wg_q[0]);
-                mbshift_ldlstmb_wgcnt   = ldlstmb_accept_wgcnt_q;
+            // Use the accept-cycle bundle and the history preceding this edge.
+            if (ldlstmb_instr_valid_i && ml_load_is_l4 && ml_has_shift_q) begin
+                mbshift_ldlstmb_wgcnt = {31'd0, ml_load_wg};
+                if (ml_load_wg != ml_last_shift_wg_q) begin
+                    mbshift_ldlstmb_pattern = 2;
+                    mbshift_ldlstmb_wgcnt = 2;
+                end else if (ml_seen_lx_after_l4_q[ml_load_wg])
+                    mbshift_ldlstmb_pattern = 3;
+                else if (ml_seen_l4_q[ml_load_wg])
+                    mbshift_ldlstmb_pattern = 1;
+                else
+                    mbshift_ldlstmb_pattern = 0;
                 u_cg_dep_mbshift_to_ldlstmb.sample();
             end
             // ---- FC-DEP-UU-01/05/06/07: UMMA->UMMA D-RAW stall ----
