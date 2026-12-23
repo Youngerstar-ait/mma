@@ -2071,9 +2071,9 @@ covergroup cg_ldlstmb_decode;
         bins swz_none     = {3'd0};
         bins swz_128B_32B = {3'd1};
         bins swz_128B     = {3'd2};
-        bins swz_64B      = {3'd3};
-        bins swz_32B      = {3'd4};
-        ignore_bins reserved = {[3'd5:3'd7]};
+        bins swz_64B      = {3'd4};
+        bins swz_32B      = {3'd6};
+        ignore_bins reserved = {3'd3, 3'd5, 3'd7};
     }
     // legal shape x multicast pairs only (ISA 8.1 legality)
     cx_shape_multicast : cross cp_shape, cp_multicast {
@@ -2358,9 +2358,9 @@ covergroup cg_umma_field_decode;
         bins swz_none     = {3'd0};
         bins swz_128B_32B = {3'd1};
         bins swz_128B     = {3'd2};
-        bins swz_64B      = {3'd3};
-        bins swz_32B      = {3'd4};
-        ignore_bins reserved = {[3'd5:3'd7]};
+        bins swz_64B      = {3'd4};
+        bins swz_32B      = {3'd6};
+        ignore_bins reserved = {3'd3, 3'd5, 3'd7};
     }
     // merged B ls_desc subfields
     cp_b_ls_start : coverpoint inst_dec.b_ls_desc[13:0] {
@@ -2382,9 +2382,9 @@ covergroup cg_umma_field_decode;
         bins swz_none     = {3'd0};
         bins swz_128B_32B = {3'd1};
         bins swz_128B     = {3'd2};
-        bins swz_64B      = {3'd3};
-        bins swz_32B      = {3'd4};
-        ignore_bins reserved = {[3'd5:3'd7]};
+        bins swz_64B      = {3'd4};
+        bins swz_32B      = {3'd6};
+        ignore_bins reserved = {3'd3, 3'd5, 3'd7};
     }
 endgroup : cg_umma_field_decode
 
@@ -2748,9 +2748,9 @@ covergroup cg_umma_a_read with function sample(
         bins swz_none     = {3'd0};
         bins swz_128B_32B = {3'd1};
         bins swz_128B     = {3'd2};
-        bins swz_64B      = {3'd3};
-        bins swz_32B      = {3'd4};
-        ignore_bins reserved = {[3'd5:3'd7]};
+        bins swz_64B      = {3'd4};
+        bins swz_32B      = {3'd6};
+        ignore_bins reserved = {3'd3, 3'd5, 3'd7};
     }
 endgroup : cg_umma_a_read
 
