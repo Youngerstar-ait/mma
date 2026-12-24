@@ -206,6 +206,11 @@ module ppu_mma_ctrl_coverage(
     input dppu_mma2ppu_mma_instr_info_t ldlstmb_instr_bundle_i,
     input dppu_mma2ppu_mma_instr_common_info_t mbshift_instr_common_info_i,
     input dppu_mma2ppu_mma_instr_info_t mbshift_instr_bundle_i,
+    // FC-DEP-ML only: actual all-instruction FIFO pops, before the
+    // independent LDLSTMB read path. Bit 0 = 1WG, bit 1 = 2WG.
+    input logic [1:0] ml_all_shift_pop_i,
+    input logic [1:0] ml_all_l4_pop_i,
+    input logic [1:0] ml_all_lx_pop_i,
     input cbdata2ppu_a_data_buffer_credit_dec,
     input cbdata2ppu_ldlstmb_data_buffer_credit_dec,
     input peer2ppu_remote_b_data_taken,
@@ -981,7 +986,6 @@ module ppu_mma_ctrl_coverage(
     // RTL paths (fresh entry vs almost-retired entry) look identical.
     int unsigned  umma_mbshift_blocking_entry;   // 0..2 = D-write/A-read vector index
     int unsigned  umma_mbshift_producer_width_class;      // producer window width class
-    int unsigned  mbshift_ldlstmb_pattern, mbshift_ldlstmb_wgcnt;
     int unsigned  tembar_wgcnt, tembar_pending_profile, tembar_last_completed_type, tembar_pending_umma_count;
     // FC-P2P (reworked): a uop that needs peer B data is held because the B
     // data has not arrived. Observe how many B groups the uop is still short of
@@ -1034,13 +1038,13 @@ module ppu_mma_ctrl_coverage(
     } async_inflight_t;
     async_inflight_t async_q[$];
 
-    // mbshift->ldlstmb sequence pattern class (monitor classification):
-    // 0=direct alternation 1=multiple pair batch 2=other-wg interleaved
-    // 3=non-4x256 ldlstmb between two 4x256
+    // FC-DEP-ML: three preceding relevant all-pop events in each WG domain.
+    // Other opcodes do not advance these projected S/L4/Lx streams.
+    typedef enum logic [1:0] {
+        ML_NONE = 2'd0, ML_SHIFT = 2'd1, ML_L4 = 2'd2, ML_LX = 2'd3
+    } ml_event_t;
+    logic [5:0] ml_history_q [0:1]; // oldest token at [5:4]
     logic ml_has_shift_q, ml_last_shift_wg_q;
-    logic [1:0] ml_seen_shift_q, ml_seen_l4_q, ml_seen_lx_after_l4_q;
-    wire ml_load_wg = ldlstmb_instr_common_info_i.wg_cnt;
-    wire ml_load_is_l4 = ldlstmb_instr_bundle_i.g_ldlstmb.shape == 3'h1;
 
     // per-instruction peer remote-B request count: peer_push_cnt snapshot
     // at accept vs current value gives the requests this instruction issued
@@ -1087,11 +1091,6 @@ module ppu_mma_ctrl_coverage(
             src_outst_meta_q <= 0; src_outst_sfa_q <= 0; src_outst_sfb_q <= 0;
             umma_accept_order_queue.delete();
             async_q.delete();
-            ml_has_shift_q <= 1'b0;
-            ml_last_shift_wg_q <= 1'b0;
-            ml_seen_shift_q <= '0;
-            ml_seen_l4_q <= '0;
-            ml_seen_lx_after_l4_q <= '0;
             umma_to_umma_uop_overlap_class <= -1;
             umma_to_umma_instruction_overlap_class = -1;
             stalled_uop_id_position <= 0;
@@ -1424,35 +1423,6 @@ module ppu_mma_ctrl_coverage(
                                         group_number: mbshift_instr_common_info_i.group_number,
                                         remain: 3'd4});
             end
-            // ---- FC-DEP-ML: MBSHIFT -> LDLSTMB.4x256b association pattern ----
-            // Mechanism (Design Spec 3.2.1): MBSHIFT and LDLSTMB.4x256b both
-            // enter the 4x256b waiting FIFO. An MBSHIFT leaves it only after a
-            // QPPU shift completion (shift_done_cnt>0), while LDLSTMB.4x256b
-            // pops UNCONDITIONALLY and bumps 4x256b_cnt on the way out; only the
-            // MB-WRITE stage is gated by that count. So the association is
-            // "this 4x256b LDLSTMB is paired with an earlier MBSHIFT of the same
-            // wg domain", and the pattern records how the stream reached it.
-            //
-            // SHAPE_4X256B is 3'h1 (gc_ppu_mma_ldlstmb_read_ctrl localparam),
-            // NOT 0 - 0 is SHAPE_128X256B. Getting this backwards would swap
-            // "is 4x256b" with "is not 4x256b".
-            if (ldlstmb_instr_valid_i && ml_seen_shift_q[ml_load_wg]) begin
-                if (ml_load_is_l4) begin
-                    ml_seen_l4_q[ml_load_wg] <= 1'b1;
-                    ml_seen_lx_after_l4_q[ml_load_wg] <= 1'b0;
-                end else if (ml_seen_l4_q[ml_load_wg]) begin
-                    ml_seen_lx_after_l4_q[ml_load_wg] <= 1'b1;
-                end
-            end
-            // A simultaneous new shift starts the next sequence in its domain.
-            if (mbshift_instr_valid_i) begin
-                ml_has_shift_q <= 1'b1;
-                ml_last_shift_wg_q <= mbshift_instr_common_info_i.wg_cnt;
-                ml_seen_shift_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b1;
-                ml_seen_l4_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b0;
-                ml_seen_lx_after_l4_q[mbshift_instr_common_info_i.wg_cnt] <= 1'b0;
-            end
-
             // Restart source counters on accept.
             if (ev_umma_accept) begin
                 src_outst_a_q    <= 0;
@@ -4097,27 +4067,32 @@ covergroup cg_dep_umma_to_mbshift;
     cx_hazard_producer_width : cross cp_umma_mbshift_hazard_type, cp_producer_window_width;
 endgroup : cg_dep_umma_to_mbshift
 
-// MBSHIFT -> LDLSTMB.4x256b write-stage association
-covergroup cg_dep_mbshift_to_ldlstmb;
+// MBSHIFT / LDLSTMB stream at the RTL dependency-registration boundary.
+// A pattern hit observes ordering, not MB-write completion or counter correctness.
+covergroup cg_dep_mbshift_to_ldlstmb with function sample(
+    input int unsigned mbshift_ldlstmb_pattern,
+    input int unsigned mbshift_ldlstmb_wgcnt
+);
     option.per_instance = 1;
 
-    // Sequence shape of the MBSHIFT -> LDLSTMB.4x256b association, classified on
-    // the accepting 4x256b LDLSTMB. Each bin is one concrete instruction stream:
-    //   direct_alternation      : S -> L4 -> S -> L4            (one-to-one)
-    //   multiple_pair_batch     : S -> L4 -> L4 -> L4           (one-to-many batch)
-    //   diff_wg_interleaved     : S(wgA) -> L4(wgB)             (foreign domain)
-    //   non_4x256_between       : S -> L4 -> Lx -> L4           (Lx never consumes)
-    // where S = MBSHIFT, L4 = LDLSTMB with shape==SHAPE_4X256B, Lx = any other
-    // LDLSTMB shape.
+    // Same-domain patterns require the complete four-event sequence in that
+    // domain's projected S/L4/Lx all-pop stream (other opcodes are ignored):
+    //   direct_alternation         : S -> L4 -> S -> L4
+    //   multiple_pair_batch        : S -> L4 -> L4 -> L4
+    //   non_4x256b_between          : S -> L4 -> Lx -> L4
+    // L4 = shape 1; Lx = any other LDLSTMB shape. Overlapping matches count.
+    // Foreign pattern: L4 whose most recent STRICTLY EARLIER-CYCLE S was in
+    // the other domain. A same-cycle S is never ordered before this L4.
+    // Foreign and complete same-domain patterns may both hold at one L4;
+    // they are separate observations, passed as atomic pattern/wgcnt pairs.
     cp_mbshift_ldlstmb_pattern : coverpoint mbshift_ldlstmb_pattern {
         bins direct_alternation        = {0};
         bins multiple_pair_batch       = {1};
         bins different_wgcnt_interleaved = {2};
         bins non_4x256b_between        = {3};
     }
-    // wgcnt domain of the association. diff_wgcnt is a real target here: it
-    // proves the per-domain 4x256b counters stay independent, so a foreign-domain
-    // LDLSTMB neither consumes nor disturbs this domain's association.
+    // WG domain of the observed sequence. Foreign interleaving is a stimulus
+    // target only; existing functional checkers must verify counter isolation.
     cp_mbshift_ldlstmb_wgcnt : coverpoint mbshift_ldlstmb_wgcnt {
         bins same_1wg      = {0};
         bins same_2wg      = {1};
@@ -4330,6 +4305,73 @@ endgroup : cg_umma_ppu2peer_req
     cg_dep_mbshift_to_ldlstmb u_cg_dep_mbshift_to_ldlstmb = new();
     cg_tembar_behavior u_cg_tembar_behavior = new();
     cg_umma_ppu2peer_req u_cg_umma_ppu2peer_req = new();
+
+    // FC-DEP-ML has one owner for both history and sampling. Use the same
+    // pre-edge all-pop events as RTL chkdep registration, not read-path issue.
+    // Different opcodes may pop from both domains together; never serialize
+    // them into an invented global order. All samples use pre-edge history.
+    always @(posedge clk) begin : sample_ml_all_pop
+        if (!reset_) begin
+            ml_history_q[0] <= '0;
+            ml_history_q[1] <= '0;
+            ml_has_shift_q <= 1'b0;
+            ml_last_shift_wg_q <= 1'b0;
+        end else if (reset_) begin
+            for (int unsigned wg = 0; wg < 2; wg++) begin
+                ml_event_t event_kind;
+                case ({ml_all_shift_pop_i[wg], ml_all_l4_pop_i[wg],
+                       ml_all_lx_pop_i[wg]})
+                    3'b100: event_kind = ML_SHIFT;
+                    3'b010: event_kind = ML_L4;
+                    3'b001: event_kind = ML_LX;
+                    default: event_kind = ML_NONE;
+                endcase
+                ml_one_event_per_domain: assert (
+                    !$isunknown({ml_all_shift_pop_i[wg], ml_all_l4_pop_i[wg],
+                                 ml_all_lx_pop_i[wg]}) &&
+                    $onehot0({ml_all_shift_pop_i[wg], ml_all_l4_pop_i[wg],
+                              ml_all_lx_pop_i[wg]})
+                ) else $error("FC-DEP-ML: invalid all-pop event vector, wg=%0d", wg);
+
+                if (event_kind == ML_L4) begin
+                    // These prefixes are distinct; emit only complete patterns.
+                    case (ml_history_q[wg])
+                        {ML_SHIFT, ML_L4, ML_SHIFT}:
+                            u_cg_dep_mbshift_to_ldlstmb.sample(0, wg);
+                        {ML_SHIFT, ML_L4, ML_L4}:
+                            u_cg_dep_mbshift_to_ldlstmb.sample(1, wg);
+                        {ML_SHIFT, ML_L4, ML_LX}:
+                            u_cg_dep_mbshift_to_ldlstmb.sample(3, wg);
+                        default: begin end
+                    endcase
+                    // Do not let a foreign S mask a valid same-domain pattern.
+                    if (ml_has_shift_q && (ml_last_shift_wg_q != (wg == 1)))
+                        u_cg_dep_mbshift_to_ldlstmb.sample(2, 2);
+                end
+
+                if (event_kind != ML_NONE)
+                    ml_history_q[wg] <= {ml_history_q[wg][3:0], event_kind};
+                else if ({ml_all_shift_pop_i[wg], ml_all_l4_pop_i[wg],
+                          ml_all_lx_pop_i[wg]} !== 3'b000)
+                    // Never bridge an invalid / unknown event into a pattern.
+                    ml_history_q[wg] <= '0;
+            end
+            // Both-S is prevented by the RTL same-opcode arbiter. Invalidate
+            // rather than choosing a fictitious winner if it ever occurs.
+            case (ml_all_shift_pop_i)
+                2'b01: begin
+                    ml_has_shift_q <= 1'b1;
+                    ml_last_shift_wg_q <= 1'b0;
+                end
+                2'b10: begin
+                    ml_has_shift_q <= 1'b1;
+                    ml_last_shift_wg_q <= 1'b1;
+                end
+                2'b00: begin end
+                default: ml_has_shift_q <= 1'b0;
+            endcase
+        end
+    end
 
 
     // Validate ownership at the request edge, before indexing the table.
@@ -4874,21 +4916,6 @@ endgroup : cg_umma_ppu2peer_req
                 if (umma_mbshift_overlap_profile >= 0)
                     u_cg_dep_umma_to_mbshift.sample();
             end
-            // ---- FC-DEP-ML: MBSHIFT -> LDLSTMB.4x256b association ----
-            // Use the accept-cycle bundle and the history preceding this edge.
-            if (ldlstmb_instr_valid_i && ml_load_is_l4 && ml_has_shift_q) begin
-                mbshift_ldlstmb_wgcnt = {31'd0, ml_load_wg};
-                if (ml_load_wg != ml_last_shift_wg_q) begin
-                    mbshift_ldlstmb_pattern = 2;
-                    mbshift_ldlstmb_wgcnt = 2;
-                end else if (ml_seen_lx_after_l4_q[ml_load_wg])
-                    mbshift_ldlstmb_pattern = 3;
-                else if (ml_seen_l4_q[ml_load_wg])
-                    mbshift_ldlstmb_pattern = 1;
-                else
-                    mbshift_ldlstmb_pattern = 0;
-                u_cg_dep_mbshift_to_ldlstmb.sample();
-            end
             // ---- FC-DEP-UU-01/05/06/07: UMMA->UMMA D-RAW stall ----
             // Real event: the RTL wb-conflict check blocked the candidate uop.
             // Use the selected WB domains. Exact overlap takes priority over partial.
@@ -5168,6 +5195,12 @@ bind psc_tb.th.dut_mma ppu_mma_ctrl_coverage u_ppu_mma_ctrl_coverage (
     .ldlstmb_instr_bundle_i(ldlstmb_instr_bundle),
     .mbshift_instr_common_info_i(mbshift_instr_common_info),
     .mbshift_instr_bundle_i(mbshift_instr_bundle),
+    .ml_all_shift_pop_i({u_instr_issue_ctrl.two_wg_all_mbshift_instr_pop,
+                         u_instr_issue_ctrl.one_wg_all_mbshift_instr_pop}),
+    .ml_all_l4_pop_i({u_instr_issue_ctrl.two_wg_all_ldlstmb_4x256_instr_pop,
+                      u_instr_issue_ctrl.one_wg_all_ldlstmb_4x256_instr_pop}),
+    .ml_all_lx_pop_i({u_instr_issue_ctrl.two_wg_all_other_ldlstmb_instr_pop,
+                      u_instr_issue_ctrl.one_wg_all_other_ldlstmb_instr_pop}),
     .cbdata2ppu_a_data_buffer_credit_dec(|cbdata2ppu_a_data_buffer_credit_dec),
     .cbdata2ppu_ldlstmb_data_buffer_credit_dec(cbdata2ppu_ldlstmb_data_buffer_credit_dec),
     .peer2ppu_remote_b_data_taken(peer2ppu_remote_b_data_taken),
