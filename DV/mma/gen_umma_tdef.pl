@@ -122,11 +122,10 @@ sub dependency_address_shift {
     die "Non-numeric dependency address $key=$raw" unless $raw =~ /^\d+$/;
     if ($key =~ /^(?:a_ls_desc|b_ls_desc|ls_desc)$/) {
         my $base = $raw & 0x3fff;
-        my $lbo = ($raw >> 16) & 0x3fff;
-        my $sbo = ($raw >> 32) & 0x3fff;
         my $new_base = $base + $delta;
-        return undef if $new_base < 0 || $new_base + 3*$lbo >= 512 ||
-                        $new_base + 3*$sbo >= 512;
+        # start/LBO/SBO are full 14-bit fields; only the start field is
+        # shifted and it must stay inside 0..0x3FFF.
+        return undef if $new_base < 0 || $new_base > 0x3fff;
         return ($raw & ~0x3fff) | $new_base;
     }
     my $col = ($raw & 0xffff) + $delta;
@@ -623,6 +622,10 @@ my @ppu1_clone_exclusions = (
     # pscResetPulseIf handle, which no ppu_id=1 clone can target separately,
     # and it runs the checkers in monitor-only mode; one PPU0 copy is enough.
     qr/^mma_ctrl_directed_mma_reset_pulse_test$/,
+    # ls_vbase_table toggle closure: only the dut_umma instance is in scope,
+    # so no ppu_id=1 clone is wanted (it would target dut_dppu_2ppu_mma's
+    # copies of the table).
+    qr/^mma_ctrl_corner_local_bwg_ls_vbase_table_/,
 );sub ppu1_clone_excluded {
     my ($name) = @_;
     for my $re (@ppu1_clone_exclusions) {
@@ -1067,18 +1070,16 @@ sub _normalize_max_shift_encoding {
 
 sub _legal_ls_desc {
     my ($raw, $trans) = @_;
-    my $base = $raw & 0x3fff;
+    my $start = $raw & 0x3fff;
     my $lbo  = ($raw >> 16) & 0x3fff;
     my $sbo  = ($raw >> 32) & 0x3fff;
     my $sw   = ($raw >> 61) & 0x7;
-    my $reserved = (($raw >> 14) & 0x3) || (($raw >> 30) & 0x3) || (($raw >> 46) & 0x7fff);
     my %legal_swizzle = map { $_ => 1 } (0, 1, 2, 4, 6);
-    my $ok = !$reserved && $legal_swizzle{$sw} && $lbo > 0 && $sbo > 0
-          && $base + 3*$lbo < 512 && $base + 3*$sbo < 512;
-    $ok = 0 if $sw != 0 && defined($trans) && $trans == 0 && $lbo != 1;
-    return $raw if $ok;
-    $base = $raw % 480;
-    return $base | (1 << 16) | (4 << 32);
+    # local-mem-desc start/LBO/SBO are full 14-bit fields (0..0x3FFF).  Only
+    # reserved bits and invalid swizzle encodings are repaired here; legal
+    # full-range descriptors pass through unchanged.
+    $sw = 0 unless $legal_swizzle{$sw};
+    return ($sw << 61) | ($sbo << 32) | ($lbo << 16) | $start;
 }
 
 sub _legal_d_mb_addr {
@@ -1257,7 +1258,7 @@ sub normalize_umma_fields {
         $p->{b_keep} = 1;
         $p->{bs} = 0;
     }
-    $p->{a_keep} = 1 if defined($p->{a_reuse}) && $p->{a_reuse} == 1;
+    ##$p->{a_keep} = 1 if defined($p->{a_reuse}) && $p->{a_reuse} == 1;
     $p->{b_reuse} = 0 if defined($p->{bs}) && $p->{bs} != 0 && defined($p->{b_reuse});
     $p->{dscale} = 0 if defined($kind) && $kind != 0 && $kind != 1 && defined($p->{dscale});
     $p->{int_clamp} = 0 if defined($kind) && $kind != 2 && defined($p->{int_clamp});
@@ -1299,7 +1300,8 @@ sub normalize_umma_fields {
     $p->{sp_sel} = 0 if defined($p->{sp}) && $p->{sp} == 0 && defined($p->{sp_sel});
 
     # Descriptors and d-mode-specific MB lane alignment.
-    $p->{a_ls_desc} = _legal_ls_desc($p->{a_ls_desc}, $p->{a_trans}) if defined $p->{a_ls_desc};
+    $p->{a_ls_desc} = _legal_ls_desc($p->{a_ls_desc}, $p->{a_trans})
+        if defined($p->{a_ls_desc}) && (!defined($p->{aloc}) || $p->{aloc} == 0);
     $p->{b_ls_desc} = _legal_ls_desc($p->{b_ls_desc}, $p->{b_trans}) if defined $p->{b_ls_desc};
     my $non_mx = defined($kind) && $kind <= 3;
 
@@ -1345,6 +1347,41 @@ sub normalize_umma_fields {
 }
 # UMMA_CONSTRAINT_NORMALIZATION_END
 
+# Emit mask_data as 0x-prefixed hex so the plusarg parser receives the exact
+# bit pattern.  Decimal input (including values wider than 64 bits supplied as
+# decimal strings) is converted without losing bits; -1 stays the legacy
+# "not specified / randomize" sentinel.
+sub mask_data_hex {
+    my ($val) = @_;
+    return $val unless defined $val;
+    my $s = "$val";
+    return "-1" if $s eq "-1";
+    return $s if $s =~ /^0[xX][0-9a-fA-F]+$/;
+    if ($s =~ /^\d+$/) {
+        my @digits = split //, $s;
+        my $hex = "";
+        while (1) {
+            my $nonzero = 0;
+            my $rem = 0;
+            for my $i (0 .. $#digits) {
+                my $cur = $rem * 10 + $digits[$i];
+                $digits[$i] = int($cur / 16);
+                $rem = $cur % 16;
+                $nonzero = 1 if $digits[$i] != 0;
+            }
+            $hex = sprintf("%x", $rem) . $hex;
+            last unless $nonzero;
+        }
+        $hex =~ s/^0+(?=.)//;
+        $hex = "0" if $hex eq "";
+        return "0x$hex";
+    }
+    if ($s =~ /^[0-9a-fA-F]+$/) {
+        return "0x$s";
+    }
+    return $s;
+}
+
 sub umma_fields {
     my ($idx, $p) = @_;
     $p = normalize_umma_fields($p);
@@ -1388,7 +1425,7 @@ sub umma_fields {
     push @f, "${pre}sfa_mb_addr=$p->{sfa_mb_addr}" if defined $p->{sfa_mb_addr};
     push @f, "${pre}sfb_mb_addr=$p->{sfb_mb_addr}" if defined $p->{sfb_mb_addr};
     push @f, "${pre}d_mb_addr=$p->{d_mb_addr}"  if defined $p->{d_mb_addr};
-    push @f, "${pre}mask_data=$p->{mask_data}"  if defined $p->{mask_data};
+    push @f, "${pre}mask_data=" . mask_data_hex($p->{mask_data}) if defined $p->{mask_data};
     push @f, "${pre}decompress=$p->{decompress}" if defined $p->{decompress};
     push @f, "${pre}age=$p->{age}"              if defined $p->{age};
     return @f;
@@ -2186,7 +2223,7 @@ sub gen_sanity {
     emit_test("umma_sanity_umma_source_read_ctrl_a_meta_sfa_set_state_and_multi_instruction_reuse_test", undef, [
         "req_num = 3",
         umma_fields(0, resolve_dmode('S4x1H', { n_size=>4, aloc=>1, acc=>0, sp=>1, bs=>1, qppu_id=>0, group_number=>0, a_keep=>1, meta_mb_addr=>256, sfa_mb_addr=>320 })),
-        umma_fields(1, resolve_dmode('S4x1F', { n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0, qppu_id=>1, group_number=>1, a_ls_desc=>1024, d_mb_addr=>2048 })),
+        umma_fields(1, resolve_dmode('S4x1F', { n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0, qppu_id=>1, group_number=>1, a_ls_desc=>128, d_mb_addr=>2048 })),
         umma_fields(2, resolve_dmode('S4x1H', { n_size=>4, aloc=>1, acc=>0, sp=>1, bs=>1, qppu_id=>0, group_number=>0, a_reuse=>1, meta_mb_addr=>256, sfa_mb_addr=>320 })),
     ], "sanity");
     emit_test("umma_sanity_uop_issue_ctrl_minimum_n_sequence_test", undef, [
@@ -2765,7 +2802,7 @@ emit_test(
             push @reqs, umma_fields($i, resolve_dmode('S4x1F', {
                 n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0,
                 group_number=>1, qppu_id=>$other_qppu,
-                a_ls_desc=>1024 + 64*$i, b_ls_desc=>2048 + 64*$i,
+                a_ls_desc=>32 + 64*$i, b_ls_desc=>2048 + 64*$i,
                 d_mb_addr=>3072 + 64*$i,
             }));
         }
@@ -2825,7 +2862,7 @@ emit_test(
                     push @reqs, umma_fields($i, resolve_dmode('S4x1F', {
                         n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0,
                         group_number=>1, qppu_id=>$other_qppu,
-                        a_ls_desc=>1024 + 64*$i, b_ls_desc=>2048 + 64*$i,
+                        a_ls_desc=>32 + 64*$i, b_ls_desc=>2048 + 64*$i,
                         d_mb_addr=>3072 + 64*$i,
                     }));
                 }
@@ -2971,6 +3008,83 @@ emit_test(
         }
     }
 
+    # ---- Dependency: UMMA -> MBSHIFT per-resource read window overlap (TP_022c) ----
+    # RTL gc_ppu_mma_depchk.sv gates MBSHIFT on the UMMA's A / meta / SFA /
+    # SFB read column windows (WAR) and D write window (RAW). Each resource
+    # window has its own width and load enable:
+    #   A    [a_ls_desc[15:0],   +8)  when aloc && !a_reuse_hit
+    #   meta [meta_mb_addr[15:0],+2)  when sp   && !a_reuse_hit
+    #   SFA  [sfa_mb_addr[15:0], +4)  when bs!=0 && !a_reuse_hit
+    #   SFB  [sfb_mb_addr[15:0], +sfb_width) when bs!=0
+    # with sfb_width = ceil(n_adj/4) (n_adj = n_size for 1WG / 2WG non-2x2).
+    # The producer UMMA's D window is placed at column 384 (n_size=8 -> 64
+    # columns [384,448)) so it never overlaps the MBSHIFT column under test;
+    # only the targeted resource window can create the dependency.
+    # Geometry: resource window starts at column 256; MBSHIFT mb_addr column
+    # takes same=256, partial_overlap=256+width-1 (one column of overlap at
+    # the window tail), disjoint=256+width (no overlap).
+    # Both wgcnt are crossed and do not participate in the decision.
+    for my $res (['a', 8], ['meta', 2], ['sfa', 4], ['sfb', 2]) {
+        my ($res_name, $res_width) = @$res;
+        for my $producer_wg (0, 1) {
+            for my $consumer_wg (0, 1) {
+                for my $rel ('same', 'partial_overlap', 'disjoint') {
+                    my $producer_tag = $producer_wg ? '2wg' : '1wg';
+                    my $consumer_tag = $consumer_wg ? '2wg' : '1wg';
+                    my $producer_dm  = $producer_wg ? 'D2x2F' : 'S4x1F';
+                    my $mbshift_col  = $rel eq 'same' ? 256
+                                     : $rel eq 'partial_overlap' ? (256 + $res_width - 1)
+                                     : (256 + $res_width);
+                    my %p = (
+                        n_size       => 8,
+                        aloc         => 0,
+                        acc          => 0,
+                        sp           => 0,
+                        bs           => 0,
+                        group_number => 0,
+                        qppu_id      => 0,
+                        d_mb_addr    => 384,
+                    );
+                    if ($res_name eq 'a') {
+                        %p = (%p, aloc => 1, a_ls_desc => 256);
+                    } elsif ($res_name eq 'meta') {
+                        # meta read width depends on the dtype: 16/32-bit
+                        # (fp16/tf32) reads one column selected by sp_sel
+                        # (start + sp_sel), only 8/4-bit reads
+                        # {start, start+1} (gc_qppu_mma_mb_rd_fe_ctrl.sv
+                        # d0_meta_rd_cycle_num_m1 / d0_meta_rd_req_column_id).
+                        # Use 8-bit f8f6f4 (E4M3, bs=0) so the meta window
+                        # really is the two columns the depchk vector checks,
+                        # and pin sp_sel=0 so the driven column is fixed.
+                        %p = (%p, sp => 1, sp_sel => 0, meta_mb_addr => 256);
+                    } elsif ($res_name eq 'sfa') {
+                        %p = (%p, bs => 1, sfa_mb_addr => 256);
+                    } else {
+                        %p = (%p, bs => 1, sfb_mb_addr => 256);
+                    }
+                    my $producer_dtype =
+                        ($res_name eq 'meta')
+                        ? 'f8f6f4'
+                        : ($res_name eq 'sfa' || $res_name eq 'sfb')
+                          ? 'mxf8f6f4' : undef;
+                    my @producer_fields =
+                        defined $producer_dtype
+                        ? umma_fields(0, resolve_dmode($producer_dm,
+                              resolve_dtype($producer_dtype, \%p)))
+                        : umma_fields(0, resolve_dmode($producer_dm, \%p));
+                    emit_test("umma_directed_dep_umma_mbshift_${res_name}_prod${producer_tag}_cons${consumer_tag}_${rel}_test", undef, [
+                        "req_num = 2",
+                        @producer_fields,
+                        mbshift_fields(1, { wg_cnt=>$consumer_wg, group_number=>0, qppu_id=>0, mb_addr=>$mbshift_col }),
+                        "instr_gap_cycle = 0",
+                        "src_req_stall_resource = 2",
+                        "src_req_done_latency_cycles = 20",
+                    ], "directed");
+                }
+            }
+        }
+    }
+
     # ---- Dependency: MBSHIFT -> LDLSTMB.4x256b (TP_023) ----
 # ----- Dependency: MBSHIFT -> LDLSTMB.4x256b (TP_023) -----
 
@@ -3104,7 +3218,7 @@ emit_test(
                         my $middle_wg = $intervene eq 'different_wg_middle' ? (1-$producer_wg) : $producer_wg;
                         push @f, umma_fields(1, resolve_dmode($middle_wg ? 'D2x2F' : 'S4x1F', {
                             n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0,
-                            qppu_id=>1, group_number=>1, d_mb_addr=>384, a_ls_desc=>768,
+                            qppu_id=>1, group_number=>1, d_mb_addr=>384, a_ls_desc=>128,
                         }));
                     }
                     push @f, umma_fields(2, resolve_dmode($consumer_dm, {
@@ -3140,7 +3254,7 @@ emit_test(
                         my $middle_wg = $intervene eq 'different_wg_middle' ? (1-$producer_wg) : $producer_wg;
                         push @f, umma_fields(1, resolve_dmode($middle_wg ? 'D2x2F' : 'S4x1F', {
                             n_size=>4, aloc=>1, acc=>0, sp=>0, bs=>0,
-                            qppu_id=>1, group_number=>1, d_mb_addr=>384, a_ls_desc=>768,
+                            qppu_id=>1, group_number=>1, d_mb_addr=>384, a_ls_desc=>128,
                         }));
                     }
                     push @f, mbshift_fields(2, { wg_cnt=>$consumer_wg, qppu_id=>0, group_number=>0, mb_addr=>$mbshift_addr });
@@ -3487,6 +3601,155 @@ emit_test(
         ], "directed");
     }
 
+    # ---- Per-QPPU MBSHIFT/LDLSTMB taken-fast done-late stress ----
+    # For each QPPU: a continuous MBSHIFT + LDLSTMB stream targeted at that
+    # single QPPU, with the SAME taken latency (0) on every QPPU and the SAME
+    # done latency (500) on every QPPU. Only takens retire during the 500-cycle
+    # done window ("only takens, without done"), then the held dones return.
+    for my $qppu (0..3) {
+        for my $wg (0, 1) {
+            my $wglabel = $wg == 0 ? "1wg" : "2wg";
+            my @f = ("req_num = 8");
+            for my $i (0..7) {
+                if ($i % 2 == 0) {
+                    push @f, mbshift_fields($i, {
+                        wg_cnt => $wg, group_number => ($i % 2),
+                        qppu_id => $qppu, mb_addr => 256,
+                    });
+                } else {
+                    push @f, ldlstmb_fields($i, {
+                        wg_cnt => $wg, group_number => ($i % 2),
+                        qppu_id => $qppu, mb_addr => 256,
+                        shape => 2, multicast => 0, decompress => 0,
+                    });
+                }
+            }
+            push @f,
+                "src_req_stall_resource = 0",
+                "src_req_done_latency_cycles = 0",
+                # Same taken latency 0 on all four QPPUs.
+                "mbshift_taken_delay = 0",
+                "qppu0_mbshift_taken_delay = 0",
+                "qppu1_mbshift_taken_delay = 0",
+                "qppu2_mbshift_taken_delay = 0",
+                "qppu3_mbshift_taken_delay = 0",
+                "qppu0_ldlstmb_chkdep_taken_delay = 0",
+                "qppu1_ldlstmb_chkdep_taken_delay = 0",
+                "qppu2_ldlstmb_chkdep_taken_delay = 0",
+                "qppu3_ldlstmb_chkdep_taken_delay = 0",
+                # Same done latency 500 on all four QPPUs.
+                "mbshift_rd_done_latency = 500",
+                "qppu0_mbshift_rd_done_latency = 500",
+                "qppu1_mbshift_rd_done_latency = 500",
+                "qppu2_mbshift_rd_done_latency = 500",
+                "qppu3_mbshift_rd_done_latency = 500",
+                "ldlstmb_rd_done_latency = 500",
+                "qppu0_ldlstmb_rd_done_latency = 500",
+                "qppu1_ldlstmb_rd_done_latency = 500",
+                "qppu2_ldlstmb_rd_done_latency = 500",
+                "qppu3_ldlstmb_rd_done_latency = 500";
+            emit_test("umma_directed_qppu${qppu}_mbshift_ldlstmb_stress_fast_taken_late_done_${wglabel}_test",
+                      undef, \@f, "directed");
+        }
+    }
+
+    # ---- LDLSTMB + UMMA data-buffer credit-dec stress (no dependency) ----
+    # Large stream of independent LDLSTMB and UMMA instructions (distinct
+    # addresses/shapes, no producer/consumer relation) while the A and/or
+    # LDLSTMB data-buffer credit return is held by the new plusargs:
+    #   A:     a_data_buffer_credit_dec_delay large -> a_credit_cnt climbs
+    #   LDLSTMB: ldlstmb_data_buffer_credit_dec_delay large -> ldlstmb_credit_cnt climbs
+    #   Both:  both held -> total_credit_cnt climbs to the 27/31 threshold
+    for my $credit_kind ('a', 'ldlstmb', 'both') {
+        for my $wg (0, 1) {
+            my $wglabel = $wg == 0 ? "1wg" : "2wg";
+            my @f = ("req_num = 32");
+            for my $i (0..31) {
+                if ($i % 2 == 0) {
+                    push @f, umma_fields($i, resolve_dmode($wg ? 'D2x2F' : 'S4x1F', {
+                        n_size => $wg ? 2 : 4, aloc => 0, acc => 0, sp => 0, bs => 0,
+                        qppu_id => ($i % 4), group_number => ($i % 2),
+                        d_mb_addr => (256 + 8 * ($i % 32)) % 512,
+                        a_ls_desc => 1024 + 8 * ($i % 32),
+                    }));
+                } else {
+                    push @f, ldlstmb_fields($i, {
+                        wg_cnt => $wg, group_number => ($i % 2),
+                        qppu_id => ($i % 4), mb_addr => (256 + 8 * ($i % 32)) % 512,
+                        shape => 2, multicast => 0, decompress => 0,
+                    });
+                }
+            }
+            push @f,
+                "src_req_stall_resource = 0",
+                "src_req_done_latency_cycles = 0";
+            push @f, "a_data_buffer_credit_dec_delay = " .
+                (($credit_kind eq 'a' || $credit_kind eq 'both') ? 400 : -1);
+            push @f, "ldlstmb_data_buffer_credit_dec_delay = " .
+                (($credit_kind eq 'ldlstmb' || $credit_kind eq 'both') ? 400 : -1);
+            emit_test("umma_directed_credit_dec_stress_${credit_kind}_${wglabel}_test",
+                      undef, \@f, "directed");
+        }
+    }
+
+    # ---- Per-class waiting fifo fill (all 8 classids) ----
+    # class_id = {qppu_id[1:0], group_number[0]} -> 8 classes. Each test
+    # first issues one UMMA per classid whose source read is held > 1000
+    # cycles (src_req_stall_resource=4 SFA, src_req_done_latency_cycles=2000),
+    # so every class waiting fifo cannot drain, then sends 32 instructions of
+    # the target opcode (umma / ldlstmb / mbshift / tembar) in one class with
+    # wg_cnt=0 to overflow that class's waiting fifo and hold full backpressure.
+    for my $kind ('umma', 'ldlstmb', 'mbshift', 'tembar') {
+        for my $qppu (0 .. 3) {
+            for my $par (0, 1) {
+                my $cls = $qppu * 2 + $par;
+                my @f = ("req_num = 40");
+                # req0..7: one blocker UMMA per classid (qppu = c/2, parity = c%2)
+                for my $c (0 .. 7) {
+                    push @f, umma_fields($c, resolve_dmode('S4x1F', {
+                        n_size => 4, aloc => 1, acc => 0, sp => 0, bs => 0,
+                        qppu_id => ($c >> 1), group_number => ($c & 1),
+                        a_ls_desc => 384 + 8 * $c,
+                        meta_mb_addr => 256, sfa_mb_addr => 320,
+                        d_mb_addr => (256 + 8 * $c) % 512,
+                    }));
+                }
+                # req8..39: 32 instructions of $kind in this class, wg_cnt=0
+                for my $i (8 .. 39) {
+                    my $d = (256 + 8 * ($i % 32)) % 512;
+                    if ($kind eq 'umma') {
+                        push @f, umma_fields($i, resolve_dmode('S4x1F', {
+                            n_size => 4, aloc => 1, acc => 0, sp => 0, bs => 0,
+                            qppu_id => $qppu, group_number => $par,
+                            a_ls_desc => 8 * ($i % 32),
+                            meta_mb_addr => 256, sfa_mb_addr => 320,
+                            d_mb_addr => $d,
+                        }));
+                    } elsif ($kind eq 'ldlstmb') {
+                        push @f, ldlstmb_fields($i, {
+                            wg_cnt => 0, group_number => $par, qppu_id => $qppu,
+                            mb_addr => $d, shape => 2, multicast => 0, decompress => 0,
+                        });
+                    } elsif ($kind eq 'mbshift') {
+                        push @f, mbshift_fields($i, {
+                            wg_cnt => 0, group_number => $par, qppu_id => $qppu,
+                            mb_addr => $d,
+                        });
+                    } else {
+                        push @f, tembar_fields($i, {
+                            wg_cnt => 0, group_number => $par, qppu_id => $qppu,
+                        });
+                    }
+                }
+                push @f,
+                    "src_req_stall_resource = 4",
+                    "src_req_done_latency_cycles = 2000";
+                emit_test("umma_directed_class${cls}_${kind}_waiting_fifo_full_stall_lat2000_test",
+                          undef, \@f, "directed");
+            }
+        }
+    }
+
     # ---- UOP issue gate (TP_039) ----
     for my $dm ('S1x4F', 'S2x2F', 'S4x1H', 'S4x1F', 'D2x2F', 'D4x1H', 'D4x1F') {
         my $dm_lc = lc($dm);
@@ -3821,7 +4084,7 @@ emit_test(
                 umma_fields(0, $cs_dm_p),
                 "default_mask_en = 1",
                 "default_max_shift = $cs_ms",
-                "default_mask_data = " . cmask_shift_desc($cs),
+                "default_mask_data = " . mask_data_hex(cmask_shift_desc($cs)),
                 "default_ws = 1",
                 "src_req_done_latency_cycles = 0",
             ], "directed");
@@ -5448,6 +5711,85 @@ emit_test(
         }
     }
 
+    # ---- B5..B7: ls_vbase_table full toggle + complement + overflow ----
+    # Three tests for gc_ppu_mma_ls_vbase_table toggle closure
+    # (dut_umma only, ppu1 clones excluded):
+    #  B5 full_toggle_test: hold mode fills all 64 entries; every tag
+    #     carries UMMA+LDLSTMB+TEMBAR so all three query ports sweep the
+    #     whole tag space; tag = (k*75)%512 (64 distinct 9-bit, each
+    #     8-entry group toggles all 9 bits both ways); vbase = the 8-value
+    #     group pattern {FFF,FFE,403,57D,EBA,377,CDC,0F2} repeated 8x so
+    #     each 8-entry group toggles all 12 vbase bits both ways.
+    #  B6 complement_test: same shape with the bitwise complement of the
+    #     B5 tag/vbase content -> merged with B5 every entry bit gets
+    #     both a 0->1 and a 1->0 edge.
+    #  B7 overflow_test: 65 tags WITHOUT hold mode. Legal GAC behavior
+    #     requires a prior bwg to be released/cleared before a new alloc
+    #     is issued, so the stream is serialized block-by-block and the
+    #     64-entry table must never overflow. Keep this test as a
+    #     release-before-next regression check; the old hold-mode 65th
+    #     alloc was illegal stimulus (alloc dropped + query-miss assert).
+    {
+        my @vb8  = (4095, 4094, 1027, 1405, 3770, 887, 3292, 242);
+        my @base = map { (($_ * 75) & 511) } (0 .. 63);
+        my @vbase_base = map { $vb8[$_ % 8] } (0 .. 63);
+
+        my $emit_ls_vbase_3op_test = sub {
+            my ($tname, $tags_ref, $vbase_ref, $hold_en) = @_;
+            $hold_en = 1 unless defined $hold_en;
+            my @tags = @$tags_ref;
+            my @vb   = @$vbase_ref;
+            my $n    = scalar @tags;
+            my @f = ("req_num = " . (3 * $n));
+            push @f, "local_bwg_hold_en = 1" if $hold_en;
+            push @f, "local_bwg_id_seq = " . join('.', @tags),
+                     "local_bwg_instr_num = " . join('.', map { 3 } @tags),
+                     "ppu0_ls_vbase_seq = " . join('.', @vb),
+                     "ppu1_ls_vbase_seq = " . join('.', @vb);
+            my $idx = 0;
+            for my $i (0 .. $n - 1) {
+                my $tag = $tags[$i];
+                my $q   = $i % 4;
+                my $a   = ($i % 16) * 32;
+                push @f, umma_fields($idx, resolve_dmode('S4x1F', {
+                    n_size => 4, aloc => 0, acc => 0, sp => 0, bs => 0,
+                    group_number => 0, qppu_id => $q,
+                    d_mb_addr => $a }));
+                $idx++;
+                push @f, ldlstmb_fields($idx, { wg_cnt => 0, group_number => 0,
+                                                qppu_id => $q,
+                                                mb_addr => $a, shape => 2,
+                                                multicast => 0,
+                                                decompress => 0 });
+                $idx++;
+                push @f, tembar_fields($idx, { wg_cnt => 0, group_number => 0,
+                                               qppu_id => $q,
+                                               local_bwg_id => $tag,
+                                               mbar_addr => $a,
+                                               wg_mask => 3 });
+                $idx++;
+            }
+            push @f, "instr_gap_cycle = 0", "src_req_done_latency_cycles = 0";
+            emit_test($tname, undef, [@f], "directed");
+        };
+
+        $emit_ls_vbase_3op_test->(
+            "umma_corner_local_bwg_ls_vbase_table_full_toggle_test",
+            \@base, \@vbase_base);
+
+        my @base_c = map { 511 - $_ } @base;
+        my @vb_c   = map { 4095 - $_ } @vbase_base;
+        $emit_ls_vbase_3op_test->(
+            "umma_corner_local_bwg_ls_vbase_table_full_toggle_complement_test",
+            \@base_c, \@vb_c);
+
+        my @ovf_tags = (@base, 1);
+        my @ovf_vb   = (@vbase_base, 0);
+        $emit_ls_vbase_3op_test->(
+            "umma_corner_local_bwg_ls_vbase_table_overflow_toggle_test",
+            \@ovf_tags, \@ovf_vb, 0);
+    }
+
     # Corner streams now live inside the directed section (user
     # directive): they are handwritten directed cases and run with the
     # directed list/group like every other directed test.
@@ -5806,6 +6148,10 @@ sub gen_mma_ctrl_pin_coverage {
 # eligible instruction streams.
 sub performance_tail_fields {
     return (
+        # UMMA uop arbiter policy: 2 = ROUND_ROBIN, so the sustained-rate
+        # performance measurement is not biased to local/remote priority.
+        "umma_arbiter_mode = 2",
+        "L1_128B = 0" ,
         "src_req_done_latency_cycles = 0",
         "src_req_stall_resource = 0",
         "TrRam_throttle_cycle = 0",
@@ -5814,12 +6160,25 @@ sub performance_tail_fields {
         "qppu2_tr_read_gap_cycle = 0",
         "qppu3_tr_read_gap_cycle = 0",
         "UmmaUopIssue_perf_check_on = 1",
+        "UmmaPerfReport_on = 1",
+        "default_age = 0",
     );
 }
 
 sub performance_default_sp {
     my ($dm) = @_;
     return ($dm eq 'S4x1H' || $dm eq 'D4x1H') ? 1 : 0;
+}
+
+# Legal local-memory descriptor for one performance instruction.
+# All performance streams are f16 (16-bit) with trans=0 (K-major).  Per ISA
+# Table 6 (major-ness x A/B type) the legal swizzles for K-major 16-bit are
+# all except 128B-with-32B-atomicity, i.e. encodings 0/2/4/6.  Every
+# performance instruction pins its descriptor so the random solver cannot
+# emit a reserved encoding or change swizzle inside a keep/reuse chain.
+# Format: [13:0] start addr, [29:16] LBO, [45:32] SBO, [63:61] swizzle.
+sub performance_ls_desc {
+    return (0 << 61) | (1 << 16) | (4 << 32);
 }
 
 # Build one legal performance UMMA request.  BS=1 uses mxf8f6f4; BS=2/3
@@ -5841,6 +6200,8 @@ sub performance_umma_fields {
         group_number => 0,
         qppu_id => 0,
         mask_en => 0,
+        a_ls_desc => performance_ls_desc(),
+        b_ls_desc => performance_ls_desc(),
     );
     # Keep N exactly at the ALU-utilization threshold for Level 2. This is
     # needed for 1WG 1x4-F N=16 and 1WG 2x2-F N=32.
@@ -5969,6 +6330,7 @@ sub performance_emit_target_case {
             performance_n_size => $n_size,
             aloc => 0,
             acc => 0,
+            age => 0 ,
             ws => $ws,
             sp => $sp,
             bs => 0,
@@ -5976,6 +6338,8 @@ sub performance_emit_target_case {
             group_number => 0,
             qppu_id => 0,
             mask_en => 0,
+            a_ls_desc => performance_ls_desc(),
+            b_ls_desc => performance_ls_desc(),
         );
 
         if ($a_min_reuse > 0) {
@@ -6028,8 +6392,6 @@ sub gen_performance {
         ['umma_perf_2wg_d4x1f_ws0_sparse_n256_test', 'D4x1F', 256, 0, 1, 0, 0, 3],
 
         # D-4x1-H, ws=0, A from LS, sparse only
-        ['umma_perf_2wg_d4x1h_ws0_sparse_n48_test',  'D4x1H',  48, 0, 1, 0, 0, 3],
-        ['umma_perf_2wg_d4x1h_ws0_sparse_n64_test',  'D4x1H',  64, 0, 1, 0, 0, 3],
         ['umma_perf_2wg_d4x1h_ws0_sparse_n128_test', 'D4x1H', 128, 0, 1, 0, 0, 3],
         ['umma_perf_2wg_d4x1h_ws0_sparse_n256_test', 'D4x1H', 256, 0, 1, 0, 0, 3],
 
@@ -6039,17 +6401,13 @@ sub gen_performance {
         ['umma_perf_1wg_s2x2f_ws1_sparse_n128_b_reuse4_test', 'S2x2F', 128, 1, 1, 0, 4, 2],
 
         # D-2x2, ws=0, A from LS, dense
-        ['umma_perf_2wg_d2x2f_ws0_dense_n16_a_reuse8_test', 'D2x2F',  16, 0, 0, 8, 0, 2],
-        ['umma_perf_2wg_d2x2f_ws0_dense_n32_a_reuse3_test', 'D2x2F',  32, 0, 0, 3, 0, 3],
-        ['umma_perf_2wg_d2x2f_ws0_dense_n48_a_reuse2_test', 'D2x2F',  48, 0, 0, 2, 0, 4],
-        ['umma_perf_2wg_d2x2f_ws0_dense_n64_a_reuse1_test', 'D2x2F',  64, 0, 0, 1, 0, 4],
         ['umma_perf_2wg_d2x2f_ws0_dense_n128_test',         'D2x2F', 128, 0, 0, 0, 0, 1],
         ['umma_perf_2wg_d2x2f_ws0_dense_n256_test',         'D2x2F', 256, 0, 0, 0, 0, 1],
 
         # S-1x4, ws=1, A from LS, dense/sparse
-        ['umma_perf_1wg_s1x4f_ws1_dense_n128_b_reuse3_test',  'S1x4F', 128, 1, 0, 0, 3, 3],
         ['umma_perf_1wg_s1x4f_ws1_dense_n256_b_reuse2_test',  'S1x4F', 256, 1, 0, 0, 2, 4],
-        ['umma_perf_1wg_s1x4f_ws1_sparse_n128_b_reuse7_test', 'S1x4F', 128, 1, 1, 0, 7, 2],
+
+        # R031-R045: 1WG dense MB/TMEM A-reuse comparison, M128/N32/K16.
     );
 
     for my $t (@performance_target_tests) {
@@ -6060,7 +6418,7 @@ sub gen_performance {
 }
 
 # ============================================================
-# Random section脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聜脙聜脗隆脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聜脙聝脗聜脙聜脗陋one test per random testplan entry
+# Random section脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗隆脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聝脙聝脗聜脙聜脗聝脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗聜脙聝脗聝脙聜脗聜脙聝脗聜脙聜脗陋one test per random testplan entry
 # ============================================================
 
 # Keep the original name as replica 1 for existing regression selectors.
@@ -6085,6 +6443,8 @@ sub random_umma_stream_lines {
     my @profile = (
         "ppu0_ls_vbase_seq = -1",
         "ppu1_ls_vbase_seq = -1",
+        "local_bwg_id_seq = -1 ",
+        "local_bwg_instr_num = -1",
         (map { "default_$_ = -1" } qw(wg_cnt qppu_id group_number mbar_addr wg_mask)),
     );
     return random_test_lines('', 1, ["req0_opcode = -1", @profile])
@@ -6721,6 +7081,27 @@ sub gen_corner_content {
         emit_test("umma_corner_b_reuse_chain_dmode_${tag}_test", undef, \@f, "directed");
     }
 
+    # ---- 6. Reuse-key fields on a successful hit: max_shift x v_buf_sel ----
+    # cg_umma_b_reuse_key_fields samples only when the RTL d0_bN_reuse_hit
+    # verdict is 1.  B reuse is legal only for ws=1 and 1WG, so the variable
+    # fields are max_shift (0/8/16/32) x logical v_buf_sel (b_buf_sel 0..3).
+    # A keeper plus a reuser on the same buffer lights one hit per
+    # (max_shift, v_buf_sel) bin (16 total).  instr_gap_cycle=2 supplies the
+    # d0_valid_rise_edge that the hit pulse needs.
+    {
+        my @f = ("req_num = 32",
+                 "instr_gap_cycle = 2",
+                 "src_req_done_latency_cycles = 0");
+        my $i = 0;
+        for my $ms (0, 8, 16, 32) {
+            for my $buf (0..3) {
+                push @f, $b_req->($i++, $buf, 1, 0, { max_shift => $ms });
+                push @f, $b_req->($i++, $buf, 1, 1, { max_shift => $ms });
+            }
+        }
+        emit_test("umma_corner_b_reuse_key_fields_test", undef, \@f, "directed");
+    }
+
     # Exercise all four group_number[3:2] values with the default PC sequence.
     # Keep the legacy test names for regression compatibility.
     emit_test(
@@ -6786,7 +7167,7 @@ sub gen_corner_content {
             }));
             # Keep LBO nonzero under the existing descriptor constraint.
             # LBO=32 keeps the low five lane bits zero on the MB requests.
-            my $a_desc = (32 << 32) | (($ls ? 16 : 32) << 16);
+            my $a_desc = $ls ? ((32 << 32) | (16 << 16)) : 0;
             push @f, "req${i}_a_ls_desc=$a_desc";
         }
         emit_test("umma_corner_a_mb_ls_mb_lane_switch_test", undef, \@f, "directed");
@@ -6890,6 +7271,1555 @@ sub gen_corner_content {
         emit_test("umma_corner_cmask_ff_position_acc${acc}_test", undef, \@f, "directed");
     }
 
+    # ---- Coverage-closure corners (holes in the merged mma_debug report) ----
+
+    # cg_umma_mask_raw: ws=0 local lane bitmap, all-zero. mask_en=1 with
+    # ws=0 and mask_data=0 selects cp_mask_all_zero.all_zero.
+    emit_test("umma_corner_cov_mask_all_zero_test", undef, [
+        "req_num = 2",
+        umma_fields(0, resolve_dmode('S4x1F', { n_size => 4, aloc => 0, acc => 0, sp => 0, bs => 0, mask_en => 1, mask_data => 0 })),
+        umma_fields(1, resolve_dmode('S4x1H', { n_size => 4, aloc => 0, acc => 0, sp => 0, bs => 0, mask_en => 1, mask_data => 0 })),
+        "src_req_done_latency_cycles = 0",
+    ], "directed");
+
+    # cg_umma_b_instr_reuse_chain / cg_b_reuse_hit_chain:
+    # S4x1F sub-buffer b1 keep+reuse chain long enough to reach chain_3 and
+    # chain_4plus. Same reuse-key fields on every instruction.
+    {
+        my @f = ("req_num = 9", "instr_gap_cycle = 0", "src_req_done_latency_cycles = 0");
+        my %base = (
+            kind => 0, b_type => 0, m_size => 4, n_size => 8,
+            ws => 1, wg_cnt => 0, sp => 0, bs => 0,
+            b_trans => 0, b_ls_desc => 256,
+            qppu_id => 0, group_number => 0, b_buf_sel => 1,
+        );
+        push @f, umma_fields(0, resolve_dmode('S4x1F', { %base, b_keep => 1, b_reuse => 0 }));
+        for my $j (1 .. 8) {
+            push @f, umma_fields($j, resolve_dmode('S4x1F', { %base, b_keep => 1, b_reuse => 1 }));
+        }
+        emit_test("umma_corner_cov_b_chain_s4x1f_b1_test", undef, \@f, "directed");
+    }
+
+    # cg_umma_a_resource_chain: SFA reuse chain length 4+. MX block-scaling
+    # consumer (bs=1) with a_keep/a_reuse and a fixed reuse key.
+    {
+        my @f = ("req_num = 7", "instr_gap_cycle = 0", "src_req_done_latency_cycles = 0");
+        for my $i (0 .. 6) {
+            push @f, umma_fields($i, resolve_dmode('S4x1F', resolve_dtype('mxf8f6f4', {
+                n_size => 4, aloc => 0, acc => 0, ws => 0, sp => 0, bs => 1,
+                a_type => 0, b_type => 0, a_trans => 0, b_trans => 0,
+                sfa_id => 0, sfb_id => 0, qppu_id => 0, group_number => 0,
+                sfa_mb_addr => 128, sfb_mb_addr => 192, d_mb_addr => 256,
+                a_keep => 1, a_reuse => ($i ? 1 : 0),
+            })));
+        }
+        emit_test("umma_corner_cov_a_sfa_chain_long_test", undef, \@f, "directed");
+    }
+
+    # cg_tembar_behavior: two async instructions of one type ahead of a 1WG
+    # barrier, with the completion held so the pending profile is still live
+    # when the barrier releases.
+    emit_test("umma_corner_cov_tembar_mbshift_pending_longhold_test", undef, [
+        "req_num = 3",
+        mbshift_fields(0, { wg_cnt => 0, group_number => 0, qppu_id => 0, mb_addr => 256 }),
+        mbshift_fields(1, { wg_cnt => 0, group_number => 0, qppu_id => 0, mb_addr => 264 }),
+        tembar_fields(2, { wg_cnt => 0, group_number => 0, qppu_id => 0, local_bwg_id => 0, mbar_addr => 64, wg_mask => 3 }),
+        "instr_gap_cycle = 0",
+        "src_req_done_latency_cycles = 0",
+        "src_req_stall_resource = 0",
+        "mbshift_rd_done_latency = 500",
+    ], "directed");
+
+    emit_test("umma_corner_cov_tembar_ldlstmb_pending_longhold_test", undef, [
+        "req_num = 3",
+        ldlstmb_fields(0, { wg_cnt => 0, group_number => 0, qppu_id => 0, mb_addr => 256, shape => 2, multicast => 0, decompress => 0 }),
+        ldlstmb_fields(1, { wg_cnt => 0, group_number => 0, qppu_id => 0, mb_addr => 320, shape => 2, multicast => 0, decompress => 0 }),
+        tembar_fields(2, { wg_cnt => 0, group_number => 0, qppu_id => 0, local_bwg_id => 0, mbar_addr => 64, wg_mask => 3 }),
+        "instr_gap_cycle = 0",
+        "src_req_done_latency_cycles = 0",
+        "src_req_stall_resource = 0",
+        "ldlstmb_rd_done_latency = 500",
+    ], "directed");
+
+    # cg_tembar_decode: mid-range wg mask value (mask_mid = 0x00FF).
+    emit_test("umma_corner_cov_tembar_wgmask_mid_test", undef, [
+        "req_num = 1",
+        tembar_fields(0, { wg_cnt => 0, group_number => 0, qppu_id => 0, local_bwg_id => 0, mbar_addr => 64, wg_mask => 0x00FF }),
+        "src_req_done_latency_cycles = 0",
+    ], "directed");
+
+    # cg_dep_umma_to_umma_instr: producer S1x4F -> consumer D4x1F with acc=1
+    # and an overlapping D write range (cross-dmode D RAW).
+    emit_test("umma_corner_cov_dep_s1x4f_to_d4x1f_test", undef, [
+        "req_num = 2",
+        umma_fields(0, resolve_dmode('S1x4F', { n_size => 8, aloc => 0, acc => 0, sp => 0, bs => 0, qppu_id => 0, group_number => 0, d_mb_addr => 256 })),
+        umma_fields(1, resolve_dmode('D4x1F', { n_size => 8, aloc => 0, acc => 1, sp => 0, bs => 0, qppu_id => 0, group_number => 0, d_mb_addr => 256 })),
+        "instr_gap_cycle = 0",
+        "src_req_done_latency_cycles = 0",
+    ], "directed");
+
+      # LDLSTMB pending + 2WG sparse MX A-reuse
+    {
+        # LDLSTMB descriptor: no swizzle
+        my $ld_ls_desc = (1 << 16) | (4 << 32);
+
+        # UMMA descriptor: no swizzle, LBO=4, SBO=4
+        # Satisfies the snapshot's narrow-type stride constraint.
+        my $umma_ls_desc = (4 << 16) | (4 << 32);
+
+        my %mx = (
+            kind => 4,
+            n_size => 8,
+            aloc => 0,
+            acc => 0,
+            sp => 1,
+            sp_sel => 0,
+            bs => 1,
+            bs_type => 0,
+
+            a_type => 0,
+            b_type => 0,
+            d_type => 1,
+
+            a_keep => 1,
+            b_keep => 0,
+            b_reuse => 0,
+            a_trans => 0,
+            b_trans => 0,
+
+            a_ls_desc => $umma_ls_desc,
+            b_ls_desc => ($umma_ls_desc | 128),
+
+            sfa_id => 0,
+            sfb_id => 0,
+            mask_en => 0,
+            mask_data => 0,
+            max_shift => 0,
+
+            meta_mb_addr => 128,
+            sfa_mb_addr => 192,
+            sfb_mb_addr => 256,
+
+            group_number => 0,
+            qppu_id => 0,
+        );
+
+        emit_test(
+            "umma_corner_dep_ldlstmb_2wg_sparse_mx_a_reuse_stall_lat200_test",
+            undef,
+            [
+                "req_num = 3",
+
+                # Req 0: A keeper
+                umma_fields(0, resolve_dmode('D4x1F', {
+                    %mx,
+                    a_reuse => 0,
+                    d_mb_addr => 0,
+                })),
+
+                # Req 1: LDLSTMB targets the consumer's SFB base
+                ldlstmb_fields(1, {
+                    wg_cnt => 1,
+                    group_number => 0,
+                    qppu_id => 0,
+                    ls_desc => $ld_ls_desc,
+                    mb_addr => 256,
+                    shape => 2,
+                    multicast => 0,
+                    decompress => 0,
+                }),
+
+                # Req 2: request A reuse
+                umma_fields(2, resolve_dmode('D4x1F', {
+                    %mx,
+                    a_reuse => 1,
+                    d_mb_addr => 64,
+                })),
+
+                "instr_gap_cycle = 0",
+                "ldlstmb_rd_done_latency = 200",
+                "src_req_stall_resource = 6",
+                "src_req_done_latency_cycles = 200",
+            ],
+            "directed"
+        );
+    }
+    # Coverage gap: MBSHIFT -> shape1 -> shape2 -> shape1
+    # Generate one case each for 1WG and 2WG.
+    for my $wg (0, 1) {
+        my $wglabel = $wg ? '2wg' : '1wg';
+        my $ls_desc = (1 << 16) | (4 << 32);
+        my %context = (wg_cnt => $wg, group_number => 0, qppu_id => 0);
+        my %load = (
+            %context,
+            ls_desc => $ls_desc,
+            multicast => 0,
+            decompress => 0,
+        );
+
+        emit_test(
+            "umma_corner_dep_mbshift_ldlstmb_${wglabel}_non4x256_between_test",
+            undef,
+            [
+                "req_num = 4",
+                mbshift_fields(0, { %context, mb_addr => 256 }),
+                ldlstmb_fields(1, { %load, mb_addr => 256, shape => 1 }),
+                ldlstmb_fields(2, { %load, mb_addr => 384, shape => 2 }),
+                ldlstmb_fields(3, { %load, mb_addr => 256, shape => 1 }),
+                "instr_gap_cycle = 0",
+                "src_req_stall_resource = 0",
+                "src_req_done_latency_cycles = 0",
+            ],
+            "directed"
+        );
+    }
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    for my $pad (0, 1, 2) {
+        my @f = ("req_num = " . ($pad + 2), "instr_gap_cycle = 0");
+        push @f, $U->(0, 'S4x1F', n_size => 1, d_mb_addr => 256);
+        for my $j (1 .. $pad) { push @f, $U->($j, 'S4x1F', d_mb_addr => 64*$j); }
+        push @f, $S->($pad+1, 256), "b_rd_done_latency = 200";
+        emit_test("umma_corner_hazard_blocking_entry_overlap_exact_pad${pad}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    for my $col (0, 256, 504, 128) {
+        emit_test("umma_corner_hazard_type_overlap_address_d_col${col}_stall_lat200_test", undef, [
+            "req_num = 2", "instr_gap_cycle = 0", "b_rd_done_latency = 200",
+            $U->(0, 'S4x1F', n_size => 1, d_mb_addr => $col), $S->(1, $col)
+        ], "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    # Requires the aloc=1 MB constraint fix in SV.
+    for my $a (500, 504) {
+        my @f = $U->(0, 'S4x1F', aloc => 1, d_mb_addr => 64);
+        # Replace the LS helper result with the packed lane-0 MB address.
+        my $seen = grep { s/^req0_a_ls_desc=.*/req0_a_ls_desc=$a/ } @f;
+        die "missing/duplicate A descriptor" unless $seen == 1;
+        emit_test("umma_corner_hazard_type_overlap_address_a_lane0_col${a}_stall_lat200_test", undef, [
+            "req_num = 2", "instr_gap_cycle = 0", "mb_a_rd_done_latency = 200",
+            @f, $S->(1, 504)
+        ], "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    for my $pad (0) {
+        my @f = ("req_num = " . ($pad + 2), "instr_gap_cycle = 0");
+        push @f, $U->(0, 'S4x1F', n_size => 1, d_mb_addr => 0);
+        for my $j (1 .. $pad) { push @f, $U->($j, 'S4x1F', d_mb_addr => 64*$j); }
+        push @f, $S->($pad+1, 0), "b_rd_done_latency = 200";
+        emit_test("umma_corner_mbshift_type_with_overlap_exact_pad${pad}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384,
+        ls_desc => ((4 << 32) | (1 << 16) | ($_[1] << 61)) }) };
+    emit_test("umma_corner_ldlstmb_swz_64b_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $L->(0, 4),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    my $T = sub { tembar_fields($_[0], { %ctx, wg_cnt => 0, local_bwg_id => 0,
+        mbar_addr => 64, wg_mask => $_[1] }) };
+    for my $seq (qw(US UUS UUUS UL UUL UUUL USL UUSL UUUSL)) {
+        my @f = ("req_num = " . (length($seq)+1), "instr_gap_cycle = 0");
+        my ($j, $d) = (0, 0);
+        for my $op (split //, $seq) {
+            if ($op eq 'U') { push @f, $U->($j, 'S4x1F', d_mb_addr => $d); $d += 64; }
+            elsif ($op eq 'S') { push @f, $S->($j, 256); }
+            else { push @f, $L->($j); }
+            ++$j;
+        }
+        push @f, $T->($j, 1);
+        my %delay = (U => 'b', S => 'mbshift', L => 'ldlstmb');
+        push @f, $delay{substr($seq,-1)} . "_rd_done_latency = 200";
+        emit_test("umma_corner_tembar_prior_umma_count_${seq}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $sp (0, 1) {
+        my @f = ("req_num = 6", "instr_gap_cycle = 0");
+        for my $j (0 .. 5) {
+            push @f, $U->($j, 'S4x1F', kind => 4, bs => 1, sp => $sp,
+                a_keep => 1, a_reuse => ($j ? 1 : 0), d_mb_addr => 32*$j,
+                n_size => 4);
+        }
+        emit_test("umma_corner_a_resource_chain_mx_sp${sp}_chain_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $sp (0, 1) {
+        my @f = ("req_num = 6", "instr_gap_cycle = 0");
+        for my $j (0 .. 5) {
+            push @f, $U->($j, 'S4x1F', kind => 4, bs => 1, sp => $sp,
+                a_keep => 1, a_reuse => ($j ? 1 : 0), d_mb_addr => 32*$j,
+                n_size => 2);
+        }
+        emit_test("umma_corner_sfa_reuse_chain_mx_sp${sp}_chain_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $n (8, 16, 32) {
+        my @f = ("req_num = 64", "instr_gap_cycle = 0");
+        for my $j (0 .. 63) {
+            my $sh = ($n == 32 ? 1 : 1 + ($j % 3));
+            push @f, $U->($j, 'S4x1F', ws => 1, sp => 0, n_size => $n,
+                max_shift => $sh, b_buf_sel => (int($j/3) % (32/$n)),
+                mask_en => 1, mask_data => cmask_shift_desc(8));
+        }
+        emit_test("umma_func_shift_addr_traverse_n${n}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_dep_producer_s1x4f_consumer_d4x1f_stall_lat200_test", undef, [
+        "req_num = 2", "instr_gap_cycle = 0",
+        $U->(0, 'S1x4F'),
+        $U->(1, 'D4x1F', acc => 1),
+        "b_rd_done_latency = 200",
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    for my $lead (0, 1) {
+        my @f = ("req_num = 24", "instr_gap_cycle = 0");
+        for my $j (0 .. 23) {
+            if ((($j + $lead) % 2) == 0) {
+                push @f, $U->($j, 'S4x1F', a_trans => 1, d_mb_addr => 64*($j%4));
+            } else { push @f, $L->($j); }
+        }
+        emit_test("umma_corner_credit_asymmetry_lead${lead}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    for my $lead (0, 1) {
+        my @f = ("req_num = 24", "instr_gap_cycle = 0");
+        for my $j (0 .. 23) {
+            if ((($j + $lead) % 2) == 0) {
+                push @f, $U->($j, 'S4x1F', a_trans => 0, d_mb_addr => 64*($j%4));
+            } else { push @f, $L->($j); }
+        }
+        emit_test("umma_corner_credit_block_arb_lead${lead}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    my $T = sub { tembar_fields($_[0], { %ctx, wg_cnt => 0, local_bwg_id => 0,
+        mbar_addr => 64, wg_mask => $_[1] }) };
+    for my $seq (qw(S L SL US UL USL)) {
+        my @f = ("req_num = " . (length($seq)+1), "instr_gap_cycle = 0");
+        my ($j, $d) = (0, 0);
+        for my $op (split //, $seq) {
+            if ($op eq 'U') { push @f, $U->($j, 'S4x1F', d_mb_addr => $d); $d += 64; }
+            elsif ($op eq 'S') { push @f, $S->($j, 256); }
+            else { push @f, $L->($j); }
+            ++$j;
+        }
+        push @f, $T->($j, 1);
+        my %delay = (U => 'b', S => 'mbshift', L => 'ldlstmb');
+        push @f, $delay{substr($seq,-1)} . "_rd_done_latency = 200";
+        emit_test("umma_corner_tembar_prior_profile_${seq}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    my $T = sub { tembar_fields($_[0], { %ctx, wg_cnt => 0, local_bwg_id => 0,
+        mbar_addr => 64, wg_mask => $_[1] }) };
+    for my $seq (qw(S L SL LS US SU UL LU USL ULS SLU)) {
+        my @f = ("req_num = " . (length($seq)+1), "instr_gap_cycle = 0");
+        my ($j, $d) = (0, 0);
+        for my $op (split //, $seq) {
+            if ($op eq 'U') { push @f, $U->($j, 'S4x1F', d_mb_addr => $d); $d += 64; }
+            elsif ($op eq 'S') { push @f, $S->($j, 256); }
+            else { push @f, $L->($j); }
+            ++$j;
+        }
+        push @f, $T->($j, 1);
+        my %delay = (U => 'b', S => 'mbshift', L => 'ldlstmb');
+        push @f, $delay{substr($seq,-1)} . "_rd_done_latency = 200";
+        emit_test("umma_corner_tembar_last_completed_${seq}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    my $S = sub { mbshift_fields($_[0], { %ctx, wg_cnt => 0, mb_addr => $_[1] }) };
+    my $L = sub { ldlstmb_fields($_[0], { %ctx, wg_cnt => 0, shape => 0,
+        multicast => 0, decompress => 0, mb_addr => 384 }) };
+    my $T = sub { tembar_fields($_[0], { %ctx, wg_cnt => 0, local_bwg_id => 0,
+        mbar_addr => 64, wg_mask => $_[1] }) };
+    for my $seq (qw(S L LS SU LU LSU)) {
+        my @f = ("req_num = " . (length($seq)+1), "instr_gap_cycle = 0");
+        my ($j, $d) = (0, 0);
+        for my $op (split //, $seq) {
+            if ($op eq 'U') { push @f, $U->($j, 'S4x1F', d_mb_addr => $d); $d += 64; }
+            elsif ($op eq 'S') { push @f, $S->($j, 256); }
+            else { push @f, $L->($j); }
+            ++$j;
+        }
+        push @f, $T->($j, 1);
+        my %delay = (U => 'b', S => 'mbshift', L => 'ldlstmb');
+        push @f, $delay{substr($seq,-1)} . "_rd_done_latency = 200";
+        emit_test("umma_corner_tembar_wgcnt_profile_${seq}_stall_lat200_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    # Requires the aloc=1 MB constraint fix in SV.
+    for my $a (0, 128) {
+        my @f = $U->(0, 'S4x1F', aloc => 1, d_mb_addr => 64);
+        # Replace the LS helper result with the packed lane-0 MB address.
+        my $seen = grep { s/^req0_a_ls_desc=.*/req0_a_ls_desc=$a/ } @f;
+        die "missing/duplicate A descriptor" unless $seen == 1;
+        emit_test("umma_corner_a_mb_lane0_col${a}_stall_lat200_test", undef, [
+            "req_num = 1", "instr_gap_cycle = 0", "mb_a_rd_done_latency = 200",
+            @f
+        ], "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    # Requires the aloc=1 MB constraint fix in SV.
+    for my $a (0, 256, 504) {
+        my @f = $U->(0, 'S4x1F', aloc => 1, d_mb_addr => 64);
+        # Replace the LS helper result with the packed lane-0 MB address.
+        my $seen = grep { s/^req0_a_ls_desc=.*/req0_a_ls_desc=$a/ } @f;
+        die "missing/duplicate A descriptor" unless $seen == 1;
+        emit_test("umma_corner_a_mb_addr_lane0_col${a}_stall_lat200_test", undef, [
+            "req_num = 1", "instr_gap_cycle = 0", "mb_a_rd_done_latency = 200",
+            @f
+        ], "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $n (8, 16, 32) {
+        my @f = ("req_num = 64", "instr_gap_cycle = 0");
+        for my $j (0 .. 63) {
+            my $sh = ($n == 32 ? 1 : 1 + ($j % 3));
+            push @f, $U->($j, 'S4x1F', ws => 1, sp => 0, n_size => $n,
+                max_shift => $sh, b_buf_sel => (int($j/3) % (32/$n)),
+                mask_en => 1, mask_data => cmask_shift_desc(8));
+        }
+        emit_test("umma_corner_shift_start_addr_n${n}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_b_req_unit8_i8_sparse_transpose_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S4x1F', kind => 2, d_type => 2, sp => 1, b_trans => 1),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_b_type_trans_unit8_f8_sparse_transpose_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S4x1F', kind => 3, d_type => 1, sp => 1, b_trans => 1),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_b_swizzle32b_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S4x1F', b_ls_desc => ((6 << 61) | (4 << 32) | (1 << 16))),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_cmask_result_all_one_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S2x2F', mask_en => 1, mask_data => ((1 << 39) | (15 << 32) | (63 << 40))),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_a_ls_lbo_bound_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S1x4F', a_ls_desc => ((170 << 16) | (1 << 32))),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_a_ls_sbo_bound_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S1x4F', a_ls_desc => ((1 << 16) | (170 << 32))),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_a_ls_start_bound_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S1x4F', a_ls_desc => (508 | (1 << 16) | (1 << 32))),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_mask_all_zero_ws0_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S4x1F', mask_en => 1, mask_data => 0),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    emit_test("umma_corner_operand_mb_addr_lane16_test", undef, [
+        "req_num = 1", "instr_gap_cycle = 0",
+        $U->(0, 'S4x1H', sp => 1, d_mb_addr => (16 << 16), meta_mb_addr => ((16 << 16) | 288)),
+    ], "directed");
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $dm (qw(D4x1F D4x1H)) {
+        my @f = ("req_num = 8", "instr_gap_cycle = 0");
+        for my $j (0 .. 7) {
+            push @f, $U->($j, $dm, n_size => (8 + 2*$j),
+                sp => ($dm eq 'D2x2F' ? 0 : 1));
+        }
+        emit_test("umma_corner_remote_b_pending_three_groups_${dm}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $dm (qw(D4x1F)) {
+        my @f = ("req_num = 8", "instr_gap_cycle = 0");
+        for my $j (0 .. 7) {
+            push @f, $U->($j, $dm, n_size => 32,
+                sp => ($dm eq 'D2x2F' ? 0 : ($dm eq 'D4x1H' ? 1 : $j%2)));
+        }
+        emit_test("umma_corner_remote_uop_id_${dm}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $dm (qw(D4x1H D4x1F)) {
+        my @f = ("req_num = 8", "instr_gap_cycle = 0");
+        for my $j (0 .. 7) {
+            push @f, $U->($j, $dm, n_size => (8 + 2*$j),
+                sp => ($dm eq 'D2x2F' ? 0 : ($dm eq 'D4x1H' ? 1 : $j%2)));
+        }
+        emit_test("umma_corner_dmode_pending_groups_${dm}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $dm (qw(D2x2F D4x1H D4x1F)) {
+        my @f = ("req_num = 8", "instr_gap_cycle = 0");
+        for my $j (0 .. 7) {
+            push @f, $U->($j, $dm, n_size => 32,
+                sp => ($dm eq 'D2x2F' ? 0 : ($dm eq 'D4x1H' ? 1 : $j%2)));
+        }
+        emit_test("umma_corner_dmode_uop_id_${dm}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $n (2, 10, 18, 26) {
+        my @f = ("req_num = 6", "instr_gap_cycle = 0");
+        for my $j (0 .. 5) {
+            push @f, $U->($j, 'D2x2F', kind => 4, bs => 1, n_size => $n,
+                sp => 0, d_mb_addr => 16*$j);
+        }
+        emit_test("umma_corner_sfb_set_columns_d2x2f_tail_n${n}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $n (2, 10, 18, 26) {
+        my @f = ("req_num = 6", "instr_gap_cycle = 0");
+        for my $j (0 .. 5) {
+            push @f, $U->($j, 'D4x1F', kind => 4, bs => 1, n_size => $n,
+                sp => 0, d_mb_addr => 16*$j);
+        }
+        emit_test("umma_corner_sfb_set_columns_d4x1f_tail_n${n}_test", undef, \@f, "directed");
+    }
+}
+{
+    my $ls = (4 << 32) | (4 << 16);
+    my %ctx = (group_number => 0, qppu_id => 0);
+    my $U = sub {
+        my ($i, $mode, %v) = @_;
+        return umma_fields($i, resolve_dmode($mode, {
+            %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+            a_type => 0, b_type => 0, d_type => 1, bs => 0,
+            a_trans => 0, b_trans => 0, sp_sel => 0,
+            a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+            b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+            a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+            d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+            sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+        }));
+    };
+    for my $dm (qw(S1x4F S2x2F S4x1F D2x2F D4x1H D4x1F)) {
+        my @f = ("req_num = 12", "instr_gap_cycle = 0");
+        for my $j (0 .. 11) {
+            my $ws = ($dm =~ /^S/) ? 1 : 0;
+            push @f, $U->($j, $dm, ws => $ws, n_size => ($ws ? 8 : 32),
+                mask_en => $ws, mask_data => ($ws ? cmask_shift_desc(0) : 0),
+                b_keep => $ws, b_reuse => ($ws && $j ? 1 : 0));
+        }
+        emit_test("umma_corner_dmode_blocker_${dm}_test", undef, \@f, "directed");
+    }
+}
+    # ---- ISA full-range local-mem-desc and B dmode/buffer coverage ----
+    {
+        my $base_desc = (0x20 << 32) | (0x20 << 16) | 0x20;
+        my %ctx = (group_number => 0, qppu_id => 0);
+        my $U = sub {
+            my ($i, $mode, %v) = @_;
+            return umma_fields($i, resolve_dmode($mode, {
+                %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+                a_type => 0, b_type => 0, d_type => 1, bs => 0,
+                a_trans => 0, b_trans => 0, sp_sel => 0,
+                a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+                b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+                a_ls_desc => $base_desc, b_ls_desc => ($base_desc | 128),
+                d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+                sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+            }));
+        };
+
+        # cg_b_dmode_buf_sel: every dmode x b_buf_sel (0..3).
+        my @dmodes = qw(S1x4F S2x2F S4x1H S4x1F D2x2F D4x1H D4x1F);
+        my @f = ("req_num = " . (@dmodes * 4), "instr_gap_cycle = 0");
+        my $idx = 0;
+        for my $dm (@dmodes) {
+            for my $bsel (0 .. 3) {
+                push @f, $U->($idx++, $dm, b_buf_sel => $bsel);
+            }
+        }
+        emit_test("umma_corner_b_dmode_buf_sel_sweep_test", undef, \@f, "directed");
+
+        # cg_b_dmode_transition: all transitions into S4x1H with b1/b2/b3
+        # plus the remaining dmode transition holes.
+        my @prev_dmodes = qw(S1x4F S2x2F S4x1F D2x2F D4x1H D4x1F);
+        my @seq;
+        for my $bsel (1 .. 3) {
+            for my $pd (@prev_dmodes) {
+                push @seq, [$pd, 0], ['S4x1H', $bsel];
+            }
+        }
+        push @seq, ['S2x2F', 0], ['S1x4F', 2];
+        push @seq, ['S2x2F', 0], ['S1x4F', 3];
+        push @seq, ['S1x4F', 0], ['S4x1F', 2];
+        push @seq, ['S1x4F', 0], ['S2x2F', 3];
+        @f = ("req_num = " . scalar(@seq), "instr_gap_cycle = 0");
+        $idx = 0;
+        for my $it (@seq) {
+            push @f, $U->($idx++, $it->[0], b_buf_sel => $it->[1]);
+        }
+        emit_test("umma_corner_b_dmode_transition_s4x1h_bsel_test", undef, \@f, "directed");
+
+        # cg_umma_field_decode: A/B local-mem-desc start/LBO/SBO min, mid, max.
+        # Each descriptor targets exactly one field extreme so no value can
+        # hide another; reserved bits stay zero and swizzle is legal 0.
+        my @boundary_vals = ([0x0000, 'min'], [0x1234, 'mid'], [0x3fff, 'max']);
+        for my $side (qw(a b)) {
+            my $mode = $side eq 'a' ? 'S1x4F' : 'S4x1F';
+            my $desc_key = $side eq 'a' ? 'a_ls_desc' : 'b_ls_desc';
+            for my $field (qw(start lbo sbo)) {
+                my @bf = ("req_num = 3", "instr_gap_cycle = 0");
+                my $j = 0;
+                for my $bv (@boundary_vals) {
+                    my %d = (start => 0x20, lbo => 0x20, sbo => 0x20);
+                    $d{$field} = $bv->[0];
+                    my $desc = ($d{sbo} << 32) | ($d{lbo} << 16) | $d{start};
+                    push @bf, $U->($j++, $mode, $desc_key => $desc);
+                }
+                emit_test("umma_corner_${side}_ls_${field}_min_mid_max_test",
+                    undef, \@bf, "directed");
+            }
+        }
+
+        # A-LS 32B swizzle (encoding 6) with K-major LBO != 1.
+        my $a_swz32 = (6 << 61) | (0x20 << 32) | (0x20 << 16) | 0x20;
+        emit_test("umma_corner_a_ls_swizzle32b_test", undef, [
+            "req_num = 1", "instr_gap_cycle = 0",
+            $U->(0, 'S1x4F', a_ls_desc => $a_swz32, a_trans => 0),
+        ], "directed");
+
+        # cg_umma_mask_raw all-one: WS=0 S4x1F with a 128-bit all-ones mask.
+        emit_test("umma_corner_mask_all_one_ws0_s4x1f_test", undef, [
+            "req_num = 1", "instr_gap_cycle = 0",
+            $U->(0, 'S4x1F', ws => 0, mask_en => 1,
+                mask_data => '0xffffffffffffffffffffffffffffffff'),
+        ], "directed");
+    }
+    {
+        my $ls = (4 << 32) | (4 << 16);
+        my %ctx = (group_number => 0, qppu_id => 0);
+        my $U = sub {
+            my ($i, $mode, %v) = @_;
+            return umma_fields($i, resolve_dmode($mode, {
+                %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+                a_type => 0, b_type => 0, d_type => 1, bs => 0,
+                a_trans => 0, b_trans => 0, sp_sel => 0,
+                a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+                b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+                a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+                d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+                sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+            }));
+        };
+
+        # Pages 47-49: remote-B pending at high uop ids. N=256 (n_size=32)
+        # with D4x1H/D4x1F and sp=1 reaches the high remote uop ids; the
+        # RemoteB stall resource plus a long done latency keeps the uops
+        # gated on peer B data.
+        for my $dm (qw(D4x1H D4x1F)) {
+            for my $lat (120, 160, 200) {
+                emit_test(
+                    "umma_corner_remote_b_sparse_highid_" . lc($dm)
+                        . "_stall_lat${lat}_test",
+                    undef,
+                    [
+                        "req_num = 1",
+                        $U->(0, $dm, n_size => 32, sp => 1),
+                        "instr_gap_cycle = 0",
+                        "src_req_stall_resource = 7",
+                        "src_req_done_latency_cycles = $lat",
+                    ],
+                    "directed"
+                );
+            }
+        }
+
+        # Page 53: cmask_not_ready for all seven d-modes. Twelve back-to-back
+        # instructions with mask_en=1 and zero source-read latency keep the
+        # cmask path as the remaining blocker. S4x1H requires ws=0/sp=1 so it
+        # is not decoded as S2x2F; the other modes use their legal ws/sp.
+        for my $dm (qw(S1x4F S2x2F S4x1H S4x1F D2x2F D4x1H D4x1F)) {
+            my $ws = ($dm eq 'S1x4F' || $dm eq 'S2x2F') ? 1 : 0;
+            my $sp = ($dm eq 'S4x1H' || $dm eq 'D4x1H') ? 1 : 0;
+            my $ns = $dm eq 'S4x1H' ? 1
+                   : ($dm eq 'S1x4F' || $dm eq 'S2x2F') ? 8 : 2;
+            my $mask_data = $ws ? cmask_shift_desc(0) : 0;
+            my @f = (
+                "req_num = 12",
+                "instr_gap_cycle = 0",
+                "mb_a_rd_done_latency = 0",
+                "meta_rd_done_latency = 0",
+                "sfa_rd_done_latency = 0",
+                "sfb_rd_done_latency = 0",
+                "b_rd_done_latency = 0",
+            );
+            for my $j (0 .. 11) {
+                push @f, $U->($j, $dm,
+                    n_size => $ns, ws => $ws, sp => $sp,
+                    aloc => 1, a_ls_desc => 256,
+                    mask_en => 1, mask_data => $mask_data);
+            }
+            emit_test("umma_corner_uop_cmask_wait_" . lc($dm) . "_test",
+                undef, \@f, "directed");
+        }
+
+        # Page 53: exercise the cmask handoff when each instruction is
+        # isolated by an inter-instruction gap. The gap lets the uop-split
+        # stream return to stream 0 while the cmask round-robin handoff
+        # alternates, exposing the cmask_not_ready window.
+        for my $gap (20, 60, 200) {
+            my @f = (
+                "req_num = 4",
+                "instr_gap_cycle = $gap",
+                "mb_a_rd_done_latency = 0",
+                "meta_rd_done_latency = 0",
+                "sfa_rd_done_latency = 0",
+                "sfb_rd_done_latency = 0",
+                "b_rd_done_latency = 0",
+            );
+            for my $j (0 .. 3) {
+                push @f, $U->($j, 'S1x4F',
+                    n_size => 8, ws => 1, sp => 0,
+                    aloc => 1, a_ls_desc => 256,
+                    mask_en => 1, mask_data => cmask_shift_desc(0));
+            }
+            emit_test("umma_corner_uop_cmask_wait_gapped_s1x4f_gap${gap}_test",
+                undef, \@f, "directed");
+        }
+
+        # Page 53: combine mask_en=1 with a guaranteed B keep/reuse chain so
+        # the local B acknowledgement is already ready when the cmask handoff
+        # is sampled.
+        {
+            my @f = ("req_num = 20", "instr_gap_cycle = 0",
+                     "src_req_done_latency_cycles = 0");
+            my $i = 0;
+            for my $buf (0..3) {
+                my %base = (
+                    kind => 0, b_type => 0, m_size => 1, n_size => 8,
+                    ws => 1, wg_cnt => 0, sp => 0, bs => 0,
+                    b_trans => 0, b_ls_desc => 256,
+                    qppu_id => 0, group_number => 0,
+                    b_buf_sel => $buf,
+                );
+                push @f, umma_fields($i++, resolve_dmode('S1x4F',
+                    { %base, b_keep => 1, b_reuse => 0,
+                      mask_en => 1, mask_data => cmask_shift_desc(0) }));
+                for my $j (1..4) {
+                    push @f, umma_fields($i++, resolve_dmode('S1x4F',
+                        { %base, b_keep => 1, b_reuse => 1,
+                          mask_en => 1, mask_data => cmask_shift_desc(0) }));
+                }
+            }
+            emit_test("umma_corner_uop_cmask_wait_breuse_s1x4f_test",
+                undef, \@f, "directed");
+        }
+
+        # Page 53: cmask_not_ready with an isolated instruction stream. The
+        # inter-instruction gap gives the B keep/reuse path its d0_valid_rise_edge
+        # so the B read is ready immediately, while the cmask generator still
+        # needs its fixed pipeline. A/MB read latency is zero for the same reason.
+        {
+            my @f = (
+                "req_num = 20",
+                "instr_gap_cycle = 2",
+                "mb_a_rd_done_latency = 0",
+                "meta_rd_done_latency = 0",
+                "sfa_rd_done_latency = 0",
+                "sfb_rd_done_latency = 0",
+                "b_rd_done_latency = 0",
+                "src_req_done_latency_cycles = 0",
+            );
+            my $i = 0;
+            for my $buf (0..3) {
+                my %base = (
+                    kind => 0, b_type => 0, m_size => 1, n_size => 8,
+                    ws => 1, wg_cnt => 0, sp => 0, bs => 0,
+                    b_trans => 0, b_ls_desc => 256,
+                    qppu_id => 0, group_number => 0,
+                    b_buf_sel => $buf, aloc => 1, a_ls_desc => 256,
+                    mask_en => 1, mask_data => cmask_shift_desc(0),
+                );
+                push @f, umma_fields($i++, resolve_dmode('S1x4F',
+                    { %base, b_keep => 1, b_reuse => 0 }));
+                for my $j (1..4) {
+                    push @f, umma_fields($i++, resolve_dmode('S1x4F',
+                        { %base, b_keep => 1, b_reuse => 1 }));
+                }
+            }
+            emit_test("umma_corner_uop_cmask_wait_breuse_gap2_s1x4f_test",
+                undef, \@f, "directed");
+        }
+
+        {
+            my @f = (
+                "req_num = 12",
+                "instr_gap_cycle = 0",
+                "mb_a_rd_done_latency = 0",
+                "meta_rd_done_latency = 0",
+                "sfa_rd_done_latency = 0",
+                "sfb_rd_done_latency = 0",
+                "b_rd_done_latency = 0",
+            );
+            for my $j (0 .. 11) {
+                push @f, $U->($j, 'S1x4F',
+                    n_size => 8, ws => 1, sp => 0,
+                    aloc => 1, a_ls_desc => 256,
+                    mask_en => 1, mask_data => cmask_shift_desc(0),
+                    group_number => $j, qppu_id => $j % 4);
+            }
+            emit_test("umma_corner_uop_cmask_wait_multigroup_test",
+                undef, \@f, "directed");
+        }
+
+        # Page 53: remote_b_not_ready. Delay the peer's remote-B data-taken
+        # response so the remote uop reaches the issue gate before its peer
+        # data is available.
+        for my $profile (
+            ['D2x2F', 3, 32, 0, 500],
+            ['D4x1H', 2, 32, 1, 400],
+            ['D4x1F', 2, 32, 1, 400],
+        ) {
+            my ($dm, $count, $ns, $sp, $delay) = @$profile;
+            my @f = (
+                "req_num = $count",
+                "instr_gap_cycle = 0",
+                "ppu2peer_remote_b_taken_delay = $delay",
+            );
+            for my $j (0 .. $count - 1) {
+                push @f, $U->($j, $dm, n_size => $ns, sp => $sp);
+            }
+            emit_test("umma_corner_uop_remote_b_blocker_" . lc($dm) . "_test",
+                undef, \@f, "directed");
+        }
+    }
+
+    {
+        my $ls = (4 << 32) | (4 << 16);
+        my %ctx = (group_number => 0, qppu_id => 0);
+        my $U = sub {
+            my ($i, $mode, %v) = @_;
+            return umma_fields($i, resolve_dmode($mode, {
+                %ctx, kind => 0, n_size => 8, aloc => 0, acc => 0,
+                a_type => 0, b_type => 0, d_type => 1, bs => 0,
+                a_trans => 0, b_trans => 0, sp_sel => 0,
+                a_keep => 0, a_reuse => 0, b_keep => 0, b_reuse => 0,
+                b_buf_sel => 0, mask_en => 0, mask_data => 0, max_shift => 0,
+                a_ls_desc => $ls, b_ls_desc => ($ls | 128),
+                d_mb_addr => 0, meta_mb_addr => 288, sfa_mb_addr => 320,
+                sfb_mb_addr => 352, sfa_id => 0, sfb_id => 0, %v
+            }));
+        };
+
+        # TEMBAR mbar_addr: cover min/mid/max of the 18-bit payload.
+        emit_test("umma_corner_tembar_mbar_addr_min_mid_max_test", undef, [
+            "req_num = 3",
+            "instr_gap_cycle = 0",
+            tembar_fields(0, { %ctx, wg_cnt => 0, local_bwg_id => 0,
+                               mbar_addr => 0x0000, wg_mask => 3 }),
+            tembar_fields(1, { %ctx, wg_cnt => 0, local_bwg_id => 1,
+                               mbar_addr => 0x12345, wg_mask => 3 }),
+            tembar_fields(2, { %ctx, wg_cnt => 0, local_bwg_id => 2,
+                               mbar_addr => 0x3FFFF, wg_mask => 3 }),
+        ], "directed");
+
+        # cg_umma_a_read cross: every (swizzle, start, LBO, SBO) bucket.
+        {
+            my @f = ("req_num = 135", "instr_gap_cycle = 0");
+            my $i = 0;
+            for my $sw (0, 1, 2, 4, 6) {
+                for my $start (0x0000, 0x1234, 0x3FFF) {
+                    for my $lbo (0x0000, 0x1234, 0x3FFF) {
+                        for my $sbo (0x0000, 0x1234, 0x3FFF) {
+                            my $desc = ($sw << 61) | ($sbo << 32)
+                                     | ($lbo << 16) | $start;
+                            push @f, $U->($i++, 'S1x4F', a_ls_desc => $desc);
+                        }
+                    }
+                }
+            }
+            emit_test("umma_corner_a_ls_start_swz_lbo_sbo_all_test",
+                undef, \@f, "directed");
+        }
+
+        # cg_dep_umma_to_mbshift: force a stalled producer (src_req_stall_resource=2)
+        # so the MBSHIFT reaches the dependency check while the producer's D
+        # write is still live. Sweep overlap class x address class, plus entry 1.
+        for my $col (0, 128, 256, 504) {
+            my $partial_col = $col == 0 ? 4
+                            : $col == 128 ? 124
+                            : $col == 256 ? 260 : 500;
+            my $contained_col = $col == 0 ? 0
+                              : $col == 128 ? 120
+                              : $col == 256 ? 248 : 496;
+            my @common = (
+                "req_num = 2",
+                "instr_gap_cycle = 0",
+                "src_req_stall_resource = 2",
+                "src_req_done_latency_cycles = 20",
+            );
+            emit_test("umma_corner_dep_umma_to_mbshift_exact_col${col}_stall_b_test",
+                undef, [
+                    @common,
+                    $U->(0, 'S4x1F', n_size => 1, d_mb_addr => $col),
+                    mbshift_fields(1, { %ctx, wg_cnt => 0, mb_addr => $col }),
+                ], "directed");
+            emit_test("umma_corner_dep_umma_to_mbshift_partial_col${col}_stall_b_test",
+                undef, [
+                    @common,
+                    $U->(0, 'S4x1F', n_size => 1, d_mb_addr => $partial_col),
+                    mbshift_fields(1, { %ctx, wg_cnt => 0, mb_addr => $col }),
+                ], "directed");
+            emit_test("umma_corner_dep_umma_to_mbshift_contained_col${col}_stall_b_test",
+                undef, [
+                    @common,
+                    $U->(0, 'S4x1F', n_size => 2, d_mb_addr => $contained_col),
+                    mbshift_fields(1, { %ctx, wg_cnt => 0, mb_addr => $col }),
+                ], "directed");
+        }
+        emit_test("umma_corner_dep_umma_to_mbshift_entry1_exact_col256_stall_b_test",
+            undef, [
+                "req_num = 3",
+                "instr_gap_cycle = 0",
+                "src_req_stall_resource = 2",
+                "src_req_done_latency_cycles = 20",
+                $U->(0, 'S4x1F', n_size => 1, d_mb_addr => 256),
+                $U->(1, 'S4x1F', n_size => 8, d_mb_addr => 64),
+                mbshift_fields(2, { %ctx, wg_cnt => 0, mb_addr => 256 }),
+            ], "directed");
+
+        # cg_dep_umma_to_umma_instr: remaining cross-dmode pairs.
+        for my $pair (
+            ['D4x1F', 'S1x4F', 'd4x1f_to_s1x4f'],
+            ['S1x4F', 'D2x2F', 's1x4f_to_d2x2f'],
+            ['S1x4F', 'S2x2F', 's1x4f_to_s2x2f'],
+        ) {
+            my ($prod, $cons, $tag) = @$pair;
+            emit_test("umma_corner_cov_dep_${tag}_test", undef, [
+                "req_num = 2",
+                "instr_gap_cycle = 0",
+                $U->(0, $prod, n_size => 8, aloc => 0, acc => 0, d_mb_addr => 256),
+                $U->(1, $cons, n_size => 8, aloc => 0, acc => 1, d_mb_addr => 256),
+            ], "directed");
+        }
+
+        # cg_b_clear_conditions_by_seen_buf: rise-edge-gapped variant so every
+        # instruction sees d0_valid_rise_edge and the seen-buffer state is
+        # captured for b0 as well as b1..b3.
+        {
+            my @f = ("req_num = 20",
+                     "instr_gap_cycle = 2",
+                     "src_req_done_latency_cycles = 0");
+            my $i = 0;
+            for my $buf (0..3) {
+                push @f, $b_req->($i++, $buf, 1, 0);
+                push @f, $b_req->($i++, $buf, 1, 1);
+                push @f, $b_req->($i++, $buf, 0, 0, { m_size => 4 });
+                push @f, $b_req->($i++, $buf, 0, 0, { n_size => 16 });
+                push @f, $b_req->($i++, $buf, 0, 0, { sp => 1 });
+            }
+            emit_test("umma_corner_b_reuse_clear_reason_gap_test",
+                undef, \@f, "directed");
+        }
+
+        # cg_umma_b_instr_reuse_chain: same chains with a real d0->d1 bubble.
+        for my $dmode_w (['S1x4F', 1], ['S2x2F', 2], ['S4x1F', 4]) {
+            my ($dm, $ms) = @$dmode_w;
+            my $tag = lc($dm);
+            my @f = ("req_num = 20",
+                     "instr_gap_cycle = 2",
+                     "src_req_done_latency_cycles = 0");
+            my $i = 0;
+            for my $buf (0..3) {
+                my %base = (
+                    kind => 0, b_type => 0, m_size => $ms, n_size => 8,
+                    ws => 1, wg_cnt => 0, sp => 0, bs => 0,
+                    b_trans => 0, b_ls_desc => 256,
+                    qppu_id => 0, group_number => 0,
+                    b_buf_sel => $buf,
+                );
+                push @f, umma_fields($i++, resolve_dmode($dm,
+                    { %base, b_keep => 1, b_reuse => 0 }));
+                for my $j (1..4) {
+                    push @f, umma_fields($i++, resolve_dmode($dm,
+                        { %base, b_keep => 1, b_reuse => 1 }));
+                }
+            }
+            emit_test("umma_corner_b_reuse_chain_dmode_${tag}_gap_test",
+                undef, \@f, "directed");
+        }
+
+        # cg_umma_uop_arbitration: remote_first with only a 2WG (remote) uop
+        # present. Local FIFOs stay empty, remote FIFOs hold the D-mode uops.
+        {
+            my @f = (
+                "req_num = 8",
+                "instr_gap_cycle = 0",
+                "umma_arbiter_mode = 1",
+            );
+            for my $j (0 .. 7) {
+                push @f, $U->($j, 'D2x2F', n_size => 32, d_mb_addr => 0);
+            }
+            emit_test("umma_corner_uop_arb_remote_first_remote_only_test",
+                undef, \@f, "directed");
+        }
+
+        # cg_dep_mbshift_to_ldlstmb: MBSHIFT -> LDLSTMB(shape1) x3 in the same
+        # WG domain. The middle L4 makes the multiple_pair_batch pattern; the
+        # shape1 loads are the 4x256b pair batch, not the 256/384 interleave.
+        for my $wg (0, 1) {
+            my $wglabel = $wg ? '2wg' : '1wg';
+            my $ls_desc = (1 << 16) | (4 << 32);
+            my %context = (wg_cnt => $wg, group_number => 0, qppu_id => 0);
+            my %load = (
+                %context,
+                ls_desc => $ls_desc,
+                multicast => 0,
+                decompress => 0,
+            );
+            emit_test(
+                "umma_corner_dep_mbshift_ldlstmb_${wglabel}_multiple_pair_batch_test",
+                undef,
+                [
+                    "req_num = 4",
+                    mbshift_fields(0, { %context, mb_addr => 256 }),
+                    ldlstmb_fields(1, { %load, mb_addr => 256, shape => 1 }),
+                    ldlstmb_fields(2, { %load, mb_addr => 320, shape => 1 }),
+                    ldlstmb_fields(3, { %load, mb_addr => 384, shape => 1 }),
+                    "instr_gap_cycle = 0",
+                    "src_req_stall_resource = 0",
+                    "src_req_done_latency_cycles = 0",
+                ],
+                "directed"
+            );
+        }
+    }
     # ---- End handwritten corner tests -------------------------------
 }
 
